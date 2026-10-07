@@ -4,7 +4,7 @@ use image::{imageops, imageops::FilterType, DynamicImage, RgbaImage};
 use serde::Deserialize;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -179,17 +179,31 @@ fn worker(cfg: Config, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>, send: i
                         .collect(),
                 ));
             }
-            // visible tiles first, then prefetch the next page so a swipe lands on loaded covers
-            let ahead = np.recent.iter().skip(p * PER_PAGE).take(2 * PER_PAGE);
-            let Some(u) = ahead.filter_map(|t| t.cover_url.as_ref()).find(|u| !tiles.contains_key(*u)) else { break };
-            match fetch_image(&agent, u) {
-                Ok(img) => tiles.insert(u.clone(), buf(&img.resize_to_fill(154, 154, FilterType::Lanczos3).to_rgba8())),
-                Err(e) => {
-                    eprintln!("tile: {e}");
-                    break; // retry on the next poll
+            // visible page first, then every other page, so any swipe lands on loaded covers.
+            // Fetched + resized PER_PAGE at a time in parallel: each fetch is ~0.2 s of latency.
+            let mut seen = HashSet::new();
+            let batch: Vec<String> = np.recent.iter().skip(p * PER_PAGE).chain(np.recent.iter().take(p * PER_PAGE))
+                .filter_map(|t| t.cover_url.clone())
+                .filter(|u| !tiles.contains_key(u) && seen.insert(u.clone()))
+                .take(PER_PAGE)
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            let got: Vec<_> = std::thread::scope(|s| {
+                let hs: Vec<_> = batch.iter().map(|u| s.spawn(|| {
+                    fetch_image(&agent, u).map(|img| buf(&img.resize_to_fill(154, 154, FilterType::Lanczos3).to_rgba8())).map_err(|e| e.to_string())
+                })).collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut failed = false;
+            for (u, r) in batch.into_iter().zip(got) {
+                match r {
+                    Ok(b) => { tiles.insert(u, b); }
+                    Err(e) => { eprintln!("tile: {e}"); failed = true; }
                 }
-            };
-            if page.load(Ordering::Relaxed) != p {
+            }
+            if failed || page.load(Ordering::Relaxed) != p { // a failure retries on the next poll
                 break;
             }
         }
