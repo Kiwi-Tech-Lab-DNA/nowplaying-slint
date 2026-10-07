@@ -8,12 +8,10 @@ Everything in BRIEF.md scope is done and verified. `APP DONE` was printed. viz b
   857de11 (backdrop-filter), 2e5b403 (all screens), b47fbb1 (checklist).
 
 ## Open items
-1. **viz isn't re-provisioned since 0c9c349.** The repo's unit now has `Nice=-10` + IO realtime. On the Pi those
-   come from boot-tuning's drop-in `/etc/systemd/system/np-slint.service.d/10-np-tuning-priority.conf`. After the
-   next `pi/provision.sh`, that drop-in can be deleted (coordinate with the boot-tuning session first).
+1. Done: viz re-provisioned (c07680f), boot-tuning's drop-in removed by provision.sh, cold boot verified (first frame 5.9 s after main, data at 14.4 s).
 2. **Knob toast not seen with a physical knob turn.** It was verified with a fake SSE bridge on the desktop, and the
    app holds a live connection to the Pi's bridge. Doug can turn a knob to confirm.
-3. Optional: RSS is 115 MB vs the POC's 99 MB. CPU is 32 % on Recently (POC 27 %).
+3. Done: no real regression. On today's data the POC measures 137 MB / 28 % on Recently, prod 117 MB / 28 %. `MALLOC_MMAP_THRESHOLD_` in the unit takes it to 107 MB.
 
 ## Traps
 - **The Pi is shared** (the boot-tuning session, tmux pane 7.2). Wrap every restart or reboot on viz in `pi/locked.sh <cmd>`.

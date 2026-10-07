@@ -34,6 +34,8 @@ Conflicts=getty@tty1.service np-kiosk.service
 [Service]
 # one malloc arena per thread kept ~20 MB of freed image buffers resident (136 -> 115 MB RSS)
 Environment=MALLOC_ARENA_MAX=2
+# glibc's dynamic mmap threshold otherwise grows past the 1.5 MB plates, which then stay on the heap (117 -> 107 MB, +1 % CPU)
+Environment=MALLOC_MMAP_THRESHOLD_=131072
 # boot-tuning: keep the cold library load from competing with the rest of boot (first frame 16.1 -> 14.1 s)
 Nice=-10
 IOSchedulingClass=realtime
