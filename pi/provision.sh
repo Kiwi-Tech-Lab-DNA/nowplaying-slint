@@ -32,7 +32,7 @@ After=np-splash.service
 Conflicts=getty@tty1.service np-kiosk.service
 
 [Service]
-# one malloc arena per thread kept ~40 MB of freed image buffers resident
+# one malloc arena per thread kept ~20 MB of freed image buffers resident (136 -> 115 MB RSS)
 Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/local/bin/nowplaying-slint --config /etc/nowplaying/config.json
 WorkingDirectory=/var/lib/nowplaying-slint
