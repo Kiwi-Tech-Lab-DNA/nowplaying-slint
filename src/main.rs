@@ -152,7 +152,7 @@ fn backdrop(src: &DynamicImage) -> RgbaImage {
 
 /// CSS box-shadow (blur `b`, i.e. sigma b/2) of a w x h rounded rect, as an image padded by `b` on every side.
 /// Pre-rendered because femtovg's GPU blur filter (Slint's drop-shadow) misrenders on VC4.
-fn shadow(w: f32, h: f32, r: f32, b: f32, [cr, cg, cb, ca]: [u8; 4]) -> Buf {
+fn shadow(w: f32, h: f32, r: f32, b: f32, [cr, cg, cb, ca]: [u8; 4]) -> RgbaImage {
     let s = if b > 20.0 { 0.25 } else { 1.0 }; // big blurs are smooth: work small, scale up
     let (pw, ph) = (((w + 2.0 * b) * s).ceil() as u32, ((h + 2.0 * b) * s).ceil() as u32);
     let mask = RgbaImage::from_fn(pw, ph, |x, y| {
@@ -169,24 +169,96 @@ fn shadow(w: f32, h: f32, r: f32, b: f32, [cr, cg, cb, ca]: [u8; 4]) -> Buf {
     if s != 1.0 {
         img = imageops::resize(&img, (w + 2.0 * b).ceil() as u32, (h + 2.0 * b).ceil() as u32, FilterType::Triangle);
     }
-    buf(&img)
+    img
 }
 
 /// `radial-gradient(120% 90% at 50% cy, rgba(120,150,190,.10) 0%, transparent 60%)` over #0a0b0e,
 /// at 1/4 scale (it's smooth; Slint scales it up)
-fn glow(cy: f32) -> Buf {
-    buf(&RgbaImage::from_fn(200, 120, |x, y| {
+fn glow(cy: f32) -> RgbaImage {
+    RgbaImage::from_fn(200, 120, |x, y| {
         let (dx, dy) = (((x as f32 + 0.5) * 4.0 - 400.0) / 960.0, ((y as f32 + 0.5) * 4.0 - 480.0 * cy) / 432.0);
         let a = 0.10 * (1.0 - dx.hypot(dy) / 0.6).max(0.0);
         let mix = |bg: f32, c: f32| (bg + a * (c - bg)).round() as u8;
         image::Rgba([mix(10.0, 120.0), mix(11.0, 150.0), mix(14.0, 190.0), 255])
-    }))
+    })
+}
+
+// ---- backdrop-filter ----
+// Chrome blurs only the backdrop inside the glass element's own box, with mirrored edges. So each glass
+// element gets a "frost" image: the blurred region of a plate, a Rust composite of what that screen paints
+// under it (images and fills; text under 86-94 % opaque glass blurs to nothing and is left out).
+const BG: [u8; 4] = [10, 11, 14, 255];
+const PILL: (u32, u32, u32, u32, f32) = (300, 417, 200, 37, 14.0); // RE-CHECK pill (fits RE-CHECKING…), blur(14px)
+const TOAST: (u32, u32, u32, u32, f32) = (240, 351, 320, 99, 20.0); // knob toast (mode-sized), blur(20px)
+const BANNER: (u32, u32, u32, u32, f32) = (0, 0, 800, 42, 10.0); // mic-offline banner, blur(10px)
+
+fn frost(plate: &RgbaImage, (x, y, w, h, sigma): (u32, u32, u32, u32, f32)) -> Buf {
+    let pad = (3.0 * sigma).ceil() as u32;
+    let src = imageops::crop_imm(plate, x, y, w, h).to_image();
+    let mirror = |v: i64, n: u32| (if v < 0 { -v - 1 } else if v >= n as i64 { 2 * n as i64 - v - 1 } else { v }).clamp(0, n as i64 - 1) as u32;
+    let padded = RgbaImage::from_fn(w + 2 * pad, h + 2 * pad, |i, j| {
+        *src.get_pixel(mirror(i as i64 - pad as i64, w), mirror(j as i64 - pad as i64, h))
+    });
+    buf(&imageops::crop_imm(&imageops::fast_blur(&padded, sigma), pad, pad, w, h).to_image())
+}
+
+/// source-over a flat colour onto a rect
+fn fill(img: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, [r, g, b, a]: [u8; 4]) {
+    let a = a as f32 / 255.0;
+    for y in y0..y1.min(img.height()) {
+        for x in x0..x1.min(img.width()) {
+            let p = img.get_pixel_mut(x, y);
+            for (i, c) in [r, g, b].into_iter().enumerate() {
+                p.0[i] = (p.0[i] as f32 * (1.0 - a) + c as f32 * a).round() as u8;
+            }
+        }
+    }
+}
+
+fn plate_from(bg: &RgbaImage) -> RgbaImage {
+    imageops::resize(bg, 800, 480, FilterType::Triangle)
+}
+
+/// Now Playing under the glass: backdrop, the dark gradient, cover shadow and cover
+fn now_plate(backdrop: Option<&RgbaImage>, cover: Option<&RgbaImage>, shadow: &RgbaImage) -> RgbaImage {
+    let mut p = backdrop.map(plate_from).unwrap_or_else(|| RgbaImage::from_pixel(800, 480, image::Rgba(BG)));
+    for y in 0..480 {
+        // linear-gradient(180deg, rgba(10,11,14,.55), rgba(10,11,14,.82))
+        fill(&mut p, 0, y, 800, y + 1, [10, 11, 14, ((0.55 + 0.27 * y as f32 / 479.0) * 255.0).round() as u8]);
+    }
+    imageops::overlay(&mut p, shadow, 40 + 24 - 70, 100 + 24 + 30 - 70);
+    match cover {
+        Some(c) => imageops::overlay(&mut p, c, 40, 100),
+        None => fill(&mut p, 40, 100, 380, 440, [0x1a, 0x1c, 0x22, 255]),
+    }
+    p
+}
+
+/// Recently under the glass: the page's tiles and the strip
+fn recently_plate(tiles: &[Option<RgbaImage>]) -> RgbaImage {
+    let mut p = RgbaImage::from_pixel(800, 480, image::Rgba(BG));
+    for (i, t) in tiles.iter().enumerate() {
+        let (x, y) = (65 + (i as u32 % 4) * 172, 64 + (i as u32 / 4) * 172);
+        match t {
+            Some(t) => imageops::overlay(&mut p, t, x as i64, y as i64),
+            None => fill(&mut p, x, y, x + 154, y + 154, [255, 255, 255, 8]),
+        }
+    }
+    fill(&mut p, 0, 414, 800, 480, [13, 14, 18, 235]);
+    fill(&mut p, 0, 414, 800, 415, [255, 255, 255, 20]);
+    p
+}
+
+fn rgba(b: &Buf) -> RgbaImage {
+    RgbaImage::from_raw(b.width(), b.height(), b.as_bytes().to_vec()).unwrap()
 }
 
 enum Msg {
     Np(Np),
     Cover(Option<(Buf, Buf, Buf)>), // 340 cover, backdrop, 44 thumb; None = no cover_url
-    Page(Vec<(Option<Buf>, bool)>),
+    Page(Vec<(Option<Buf>, bool)>, Option<Buf>), // tiles, frost under the playing tile's EQ badge
+    Frost(usize, Buf, Buf),                       // screen kind (F_*): toast frost, banner frost
+    Pill(Buf),
     Album(String, Option<Album>, Option<Buf>),
     Modes(Vec<String>, Option<Knob>),
     Knob(Knob),
@@ -213,6 +285,20 @@ fn worker(api: Api, poll: u64, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>)
     let mut tiles: HashMap<String, Buf> = HashMap::new(); // ponytail: unbounded, ~95 KB per tile, recent[] is capped server-side
     let mut sent_key = String::new();
     let mut next = Instant::now();
+    let shadow = shadow(292.0, 292.0, 12.0, 70.0, [0, 0, 0, 217]);
+    // static screens' plates: boot and idle glows, the album panel
+    let mut album = RgbaImage::from_pixel(800, 480, image::Rgba(BG));
+    fill(&mut album, 0, 0, 300, 480, [255, 255, 255, 4]);
+    fill(&mut album, 299, 0, 300, 480, [255, 255, 255, 15]);
+    for (k, p) in [(F_BOOT, plate_from(&glow(0.46))), (F_IDLE, plate_from(&glow(0.38))), (F_ALBUM, album)] {
+        post(Msg::Frost(k, frost(&p, TOAST), frost(&p, BANNER)));
+    }
+    let now = |bd: Option<&RgbaImage>, c: Option<&RgbaImage>| {
+        let p = now_plate(bd, c, &shadow);
+        post(Msg::Pill(frost(&p, PILL)));
+        post(Msg::Frost(F_NOW, frost(&p, TOAST), frost(&p, BANNER)));
+    };
+    now(None, None);
     loop {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(poll);
@@ -223,9 +309,16 @@ fn worker(api: Api, poll: u64, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>)
                     if np.cover_url != cover_url && np.state == "playing" {
                         cover_url = np.cover_url.clone();
                         match cover_url.as_deref().map(|u| api.image(u)) {
-                            Some(Ok(img)) => post(Msg::Cover(Some((fit(&img, 340), buf(&backdrop(&img)), fit(&img, 44))))),
+                            Some(Ok(img)) => {
+                                let (c, bd) = (img.resize_to_fill(340, 340, FilterType::Lanczos3).to_rgba8(), backdrop(&img));
+                                post(Msg::Cover(Some((buf(&c), buf(&bd), fit(&img, 44)))));
+                                now(Some(&bd), Some(&c));
+                            }
                             Some(Err(e)) => eprintln!("cover: {e}"),
-                            None => post(Msg::Cover(None)),
+                            None => {
+                                post(Msg::Cover(None));
+                                now(None, None);
+                            }
                         }
                     }
                 }
@@ -243,12 +336,16 @@ fn worker(api: Api, poll: u64, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>)
             );
             if key != sent_key {
                 sent_key = key;
-                post(Msg::Page(
-                    visible
-                        .iter()
-                        .map(|t| (t.cover_url.as_ref().and_then(|u| tiles.get(u)).cloned(), cur.is_some() && t.id == cur))
-                        .collect(),
-                ));
+                let page: Vec<(Option<Buf>, bool)> = visible
+                    .iter()
+                    .map(|t| (t.cover_url.as_ref().and_then(|u| tiles.get(u)).cloned(), cur.is_some() && t.id == cur))
+                    .collect();
+                let imgs: Vec<Option<RgbaImage>> = page.iter().map(|(b, _)| b.as_ref().map(rgba)).collect();
+                // EQ badge: top/right 8 on the tile, 20x19, blur(4px)
+                let badge = page.iter().zip(&imgs).find(|((_, c), _)| *c).and_then(|(_, i)| i.as_ref()).map(|i| frost(i, (126, 8, 20, 19, 4.0)));
+                let p = recently_plate(&imgs);
+                post(Msg::Frost(F_RECENT, frost(&p, TOAST), frost(&p, BANNER)));
+                post(Msg::Page(page, badge));
             }
             // visible page first, then every other page, so any swipe lands on loaded covers.
             // Fetched + resized PER_PAGE at a time in parallel: each fetch is ~0.2 s of latency.
@@ -310,7 +407,13 @@ struct App {
     modes_at: Option<Instant>,
     toast: Timer,
     beat: Option<Instant>,
+    frosts: [(Image, Image); 5], // per screen kind (F_*): toast, banner
 }
+const F_NOW: usize = 0;
+const F_IDLE: usize = 1;
+const F_RECENT: usize = 2;
+const F_ALBUM: usize = 3;
+const F_BOOT: usize = 4;
 thread_local! {
     static APP: RefCell<App> = RefCell::new(App {
         np: Np::default(),
@@ -323,6 +426,7 @@ thread_local! {
         modes_at: None,
         toast: Timer::default(),
         beat: None,
+        frosts: Default::default(),
     });
 }
 
@@ -361,6 +465,15 @@ fn tick(ui: &AppWindow) {
             ui.invoke_banner_restart();
         }
         ui.set_banner_on(off);
+        let k = match ui.get_screen() {
+            _ if !ui.get_have_np() => F_BOOT,
+            0 if ui.get_playing() => F_NOW,
+            0 => F_IDLE,
+            1 => F_RECENT,
+            _ => F_ALBUM,
+        };
+        ui.set_toast_frost(a.frosts[k].0.clone());
+        ui.set_banner_frost(a.frosts[k].1.clone());
         let np = &a.np;
         if ui.get_screen() != 0 || np.state != "playing" {
             return;
@@ -510,11 +623,17 @@ fn apply(ui: &AppWindow, m: Msg) {
             ui.set_backdrop(b);
             ui.set_thumb(t);
         }
-        Msg::Page(v) => {
+        Msg::Page(v, badge) => {
             let tiles: Vec<Tile> =
                 v.into_iter().map(|(b, cur)| Tile { img: b.map(Image::from_rgba8).unwrap_or_default(), cur }).collect();
             ui.set_tiles(ModelRc::new(VecModel::from(tiles)));
+            ui.set_badge_frost(badge.map(Image::from_rgba8).unwrap_or_default());
         }
+        Msg::Frost(k, t, b) => {
+            APP.with(|a| a.borrow_mut().frosts[k] = (Image::from_rgba8(t), Image::from_rgba8(b)));
+            tick(ui);
+        }
+        Msg::Pill(p) => ui.set_now_frost(Image::from_rgba8(p)),
         Msg::Album(id, al, cover) => {
             if ui.get_screen() != 2 || APP.with(|a| a.borrow().album_id.as_deref() != Some(&id)) {
                 return; // navigated away (or to another album) meanwhile
@@ -590,13 +709,14 @@ fn main() {
     unsafe { libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t) };
     let img = ui.global::<Img>();
     // box-shadow: 0 30px 70px -24px rgba(0,0,0,.85) on the 340 cover (spread -24 -> 292 box)
-    img.set_cover_shadow(Image::from_rgba8(shadow(292.0, 292.0, 12.0, 70.0, [0, 0, 0, 217])));
-    img.set_album_shadow(Image::from_rgba8(shadow(204.0, 204.0, 0.0, 50.0, [0, 0, 0, 217])));
-    img.set_toast_shadow(Image::from_rgba8(shadow(280.0, 59.0, 0.0, 50.0, [0, 0, 0, 204])));
-    img.set_knob(Image::from_rgba8(shadow(13.0, 13.0, 6.5, 6.0, [0, 0, 0, 128])));
-    img.set_glow(Image::from_rgba8(shadow(7.0, 7.0, 3.5, 8.0, [0x76, 0xcf, 0x8a, 255])));
-    img.set_boot_bg(Image::from_rgba8(glow(0.46)));
-    img.set_idle_bg(Image::from_rgba8(glow(0.38)));
+    let set = |b: RgbaImage| Image::from_rgba8(buf(&b));
+    img.set_cover_shadow(set(shadow(292.0, 292.0, 12.0, 70.0, [0, 0, 0, 217])));
+    img.set_album_shadow(set(shadow(204.0, 204.0, 0.0, 50.0, [0, 0, 0, 217])));
+    img.set_toast_shadow(set(shadow(280.0, 59.0, 0.0, 50.0, [0, 0, 0, 204])));
+    img.set_knob(set(shadow(13.0, 13.0, 6.5, 6.0, [0, 0, 0, 128])));
+    img.set_glow(set(shadow(7.0, 7.0, 3.5, 8.0, [0x76, 0xcf, 0x8a, 255])));
+    img.set_boot_bg(set(glow(0.46)));
+    img.set_idle_bg(set(glow(0.38)));
 
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
     let api = Api { agent, base: cfg.base, token: cfg.token };

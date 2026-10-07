@@ -494,8 +494,8 @@ component NowScreen {
         r: 18.5px;
         fill: #12141ab8;
         frost: frost;
-        fx: 200px;
-        fy: 380px;
+        fx: 300px;   // main.rs PILL
+        fy: 417px;
         row := HorizontalLayout {
             padding-left: 22px;
             padding-right: 22px;
@@ -563,8 +563,8 @@ component RecentlyScreen {
             bw: 0;
             fill: #00000073;
             frost: badge-frost;
-            fx: parent.absolute-position.x + 154px - 8px - self.width;
-            fy: parent.absolute-position.y + 8px;
+            fx: self.absolute-position.x;   // the frost is exactly this badge (main.rs)
+            fy: self.absolute-position.y;
             Eq { x: 4px; y: 4px; h: 11px; w: 2.5px; delays: [0, 0.35, 0.7]; gap: 2px; }
         }
     }
@@ -881,7 +881,7 @@ component Toast {
         r: 18px;
         fill: #14161cdb;
         frost: frost;
-        fx: 240px;
+        fx: 240px;   // main.rs TOAST
         fy: 351px;
         // header row: icon 20 + 11 + label, meta right
         Icon {

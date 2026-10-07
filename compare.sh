@@ -13,6 +13,7 @@ long     np-long     -
 busy     np-playing  busy
 recently np-playing  recently
 page2    np-playing  recently,page:1
+badge    np-badge    recently
 stopped  np-idle     -
 empty    np-empty    -
 album    np-playing  recently,album:1440783625
