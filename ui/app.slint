@@ -1,0 +1,512 @@
+// Port of ~/Code/nowplaying-pi/index.html (Now Playing + Recently Played) at 800x480.
+// Coordinates come straight from the kiosk's CSS box model; comments name the CSS they mirror.
+import "../fonts/Montserrat-Medium.ttf";
+import "../fonts/Montserrat-SemiBold.ttf";
+import "../fonts/Montserrat-Bold.ttf";
+
+global K {
+    out property <color> ac: #00c8e6;           // oklch(0.76 0.145 212)
+    out property <color> fg: #f3f4f6;
+    // Montserrat's natural line height is 1.219em; Slint's factor is relative to that, CSS's to font-size
+    out property <float> lh: 1 / 1.219;
+}
+
+export struct Tile { img: image, cur: bool }
+
+// CSS: line-height:1 text box; the glyphs sit centred in a box exactly font-size tall
+component T inherits Text {
+    font-family: "Montserrat";
+    color: K.fg;
+    vertical-alignment: center;
+}
+
+// three bars, CSS @keyframes eq: scaleY .35 <-> 1, .9s ease-in-out, staggered by `g`
+component Eq {
+    in property <length> h;
+    in property <length> w;
+    in property <float> g;
+    in property <duration> period: 900ms;
+    in property <color> bar: K.ac;
+    in property <int> n: 3;
+    in property <length> gap: 2.5px;
+    width: w * n + gap * (n - 1);
+    height: h;
+    for i in n: Rectangle {
+        x: i * (w + gap);
+        width: w;
+        property <float> t: Math.mod(animation-tick() / period + i * g * 1000ms / period, 1);
+        height: h * (0.35 + 0.65 * (0.5 - 0.5 * Math.cos(t * 360deg)));
+        y: h - self.height;
+        background: bar;
+        border-radius: 2px;
+    }
+}
+
+component Tab {
+    in property <string> label;
+    in property <bool> on;
+    callback tap();
+    // CSS: column, gap 9: 18px text + 2px underline = 29px, centred in the 60px bar
+    VerticalLayout {
+        spacing: 9px;
+        txt := T {
+            text: label;
+            font-size: 18px;
+            height: 18px;
+            font-weight: 600;
+            letter-spacing: 0.13 * 18px;
+            color: on ? #f4f5f7 : #f3f4f661;     // rgba(243,244,246,0.38)
+            animate color { duration: 300ms; }
+        }
+        Rectangle {
+            height: 2px;
+            Rectangle {
+                width: on ? parent.width : 0;     // transform:scaleX(0|1), origin centre
+                opacity: on ? 1 : 0;
+                animate width, opacity { duration: 300ms; easing: ease; }
+                border-radius: 2px;
+                background: K.ac;
+            }
+        }
+    }
+    TouchArea { clicked => { tap(); } }
+}
+
+component Tabs {
+    in property <int> screen;
+    in property <string> clock;
+    callback go(int);
+    width: 800px;
+    height: 60px;
+    HorizontalLayout {
+        x: 32px;
+        y: 15.5px;
+        spacing: 34px;
+        alignment: start;
+        Tab { label: "NOW PLAYING"; on: screen == 0; tap => { go(0); } }
+        Tab { label: "RECENTLY PLAYED"; on: screen == 1; tap => { go(1); } }
+    }
+    clk := T {
+        text: clock;
+        font-size: 13px;
+        height: 13px;
+        font-weight: 500;
+        letter-spacing: 0.04 * 13px;
+        color: #f3f4f680;
+        x: 768px - self.width;
+        y: 30px - 6.5px;
+    }
+    Rectangle {
+        width: 7px;
+        height: 7px;
+        x: clk.x - 10px - 7px;
+        y: 30px - 3.5px;
+        border-radius: 3.5px;
+        background: #76cf8a;   // oklch(0.78 0.13 150)
+        drop-shadow-blur: 8px;
+        drop-shadow-color: #76cf8a;
+    }
+}
+
+// a rounded, clipped image with the kiosk's 1px inset outline
+component Art {
+    in property <image> img;
+    in property <length> r;
+    in property <color> outline: #ffffff12;
+    in property <brush> empty: transparent;
+    Rectangle {
+        border-radius: r;
+        clip: true;
+        background: empty;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: img;
+            image-fit: cover;
+        }
+    }
+    Rectangle {
+        border-radius: r;
+        border-width: 1px;
+        border-color: outline;
+    }
+    @children
+}
+
+component NowScreen {
+    in property <image> cover;
+    in property <image> backdrop;
+    in property <string> title;
+    in property <string> artist;
+    in property <string> album;
+    in property <float> pct;
+    in property <string> elapsed;
+    in property <string> total;
+
+    // backdrop: cover with blur(64px) saturate(1.3) scale(1.4) — blurred in Rust (see blur.rs)
+    Image {
+        width: 800px;
+        height: 480px;
+        source: backdrop;
+        image-fit: fill;
+    }
+    Rectangle {
+        background: @linear-gradient(180deg, #0a0b0e8c 0%, #0a0b0ed1 100%);
+    }
+
+    // cover 340x340 at (40,100); CSS box-shadow 0 30px 70px -24px — Slint has no spread,
+    // so shrink the shadow caster by the spread instead
+    Rectangle {
+        x: 40px + 24px;
+        y: 100px + 24px;
+        width: 340px - 48px;
+        height: 340px - 48px;
+        border-radius: 12px;
+        background: #0a0b0e;
+        drop-shadow-offset-y: 30px;
+        drop-shadow-blur: 70px;
+        drop-shadow-color: #000000d9;
+    }
+    Art {
+        x: 40px;
+        y: 100px;
+        width: 340px;
+        height: 340px;
+        r: 12px;
+        img: cover;
+        empty: #1a1c22;
+    }
+
+    // right column: x 420, width 340, vertically centred in the 60..480 area
+    VerticalLayout {
+        x: 420px;
+        y: 60px;
+        width: 340px;
+        height: 420px;
+        alignment: center;
+        HorizontalLayout {
+            spacing: 9px;
+            height: 13px;
+            alignment: start;
+            Eq { h: 13px; w: 3px; g: 0.3; }
+            T {
+                text: "NOW PLAYING";
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.22 * 11px;
+                color: K.ac;
+            }
+        }
+        Rectangle { height: 14px; }
+        T {
+            text: title;
+            font-size: 44px;
+            font-weight: 700;
+            letter-spacing: -0.01 * 44px;
+            color: #fbfbfd;
+            line-height-factor: 1.04 * K.lh;
+            wrap: word-wrap;
+            overflow: clip;               // -webkit-line-clamp: 2 (ponytail: clips, no ellipsis; Slint's wrap+elide drops to 1 line)
+            max-height: 2 * 1.04 * 44px + 1px;
+            vertical-alignment: top;
+        }
+        Rectangle { height: 12px; }
+        T {
+            text: artist;
+            font-size: 24px;
+            height: 1.2 * 24px;
+            font-weight: 600;
+            color: K.ac;
+            overflow: elide;
+        }
+        Rectangle { height: 5px; }
+        T {
+            text: album;
+            font-size: 15px;
+            height: 1.2 * 15px;
+            font-weight: 500;
+            color: #f3f4f675;
+            overflow: elide;
+        }
+        Rectangle { height: 34px; }
+        Rectangle {
+            height: 5px;
+            border-radius: 2.5px;
+            background: #ffffff21;
+            Rectangle {
+                x: 0;
+                width: parent.width * pct;
+                border-radius: 2.5px;
+                background: K.ac;
+            }
+            Rectangle {
+                x: parent.width * pct - 6.5px;
+                y: (5px - 13px) / 2;
+                width: 13px;
+                height: 13px;
+                border-radius: 6.5px;
+                background: white;
+                drop-shadow-offset-y: 2px;
+                drop-shadow-blur: 6px;
+                drop-shadow-color: #00000080;
+            }
+        }
+        Rectangle { height: 9px; }
+        Rectangle {
+            height: 13px;
+            T {
+                x: 0;
+                text: elapsed;
+                font-size: 13px;
+                font-weight: 500;
+                color: #f3f4f6b3;
+            }
+            T {
+                x: parent.width - self.width;
+                text: total;
+                font-size: 13px;
+                font-weight: 500;
+                color: #f3f4f666;
+            }
+        }
+    }
+
+    // RE-CHECK pill: bottom 26, padding 11/22, 1px border -> 37px tall
+    pill := Rectangle {
+        y: 480px - 26px - 37px;
+        height: 37px;
+        x: (800px - self.width) / 2;
+        width: row.preferred-width + 2px;
+        border-radius: 18.5px;
+        background: #12141ab8;
+        border-width: 1px;
+        border-color: #ffffff1a;
+        row := HorizontalLayout {
+            padding-left: 22px;
+            padding-right: 22px;
+            spacing: 10px;
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                y: (parent.height - 8px) / 2;
+                border-radius: 4px;
+                background: K.ac;
+                // @keyframes breathe: opacity .5 <-> 1, 1.8s ease-in-out
+                opacity: 0.75 - 0.25 * Math.cos(Math.mod(animation-tick() / 1800ms, 1) * 360deg);
+            }
+            T {
+                text: "RE-CHECK";
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: 0.16 * 13px;
+                color: #eceef2;
+            }
+        }
+    }
+}
+
+component RecentlyScreen {
+    in property <[Tile]> tiles;
+    in property <int> page;
+    in property <int> pages;
+    in property <bool> playing;
+    in property <image> thumb;
+    in property <string> title;
+    in property <string> artist;
+    callback go-now();
+    callback swipe(length);
+
+    // swipe paging: CSS touchend dx < -40 / > 40
+    TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.up) {
+                swipe(self.mouse-x - self.pressed-x);
+            }
+        }
+    }
+
+    // grid 4x154 + 3x18 = 670 wide, 2 rows + gap 16 + dots = 347 tall, centred in 60..414
+    for t[i] in tiles: Art {
+        x: 65px + Math.mod(i, 4) * 172px;
+        y: 63.5px + floor(i / 4) * 172px;
+        width: 154px;
+        height: 154px;
+        r: 10px;
+        outline: #ffffff0f;
+        img: t.img;
+        empty: #ffffff08;
+        if t.cur: Rectangle {
+            // eq badge: top/right 8, padding 4, 3 bars of 2.5 with 2px gaps
+            x: 154px - 8px - self.width;
+            y: 8px;
+            width: 3 * 2.5px + 2 * 2px + 8px;
+            height: 11px + 8px;
+            border-radius: 6px;
+            background: #00000073;
+            Eq { x: 4px; y: 4px; h: 11px; w: 2.5px; g: 0.35; gap: 2px; }
+        }
+    }
+    if tiles.length == 0: T {
+        x: 65px;
+        y: 63.5px;
+        text: "Nothing recently played";
+        font-size: 15px;
+        font-weight: 500;
+        color: #f3f4f666;
+    }
+    HorizontalLayout {
+        y: 63.5px + 326px + 16px;
+        height: 5px;
+        spacing: 7px;
+        alignment: center;
+        for i in pages: Rectangle {
+            width: i == page ? 18px : 5px;
+            border-radius: 2.5px;
+            background: i == page ? #f3f4f6d9 : #f3f4f647;
+        }
+    }
+
+    // bottom strip: 66px, border-top 1px
+    Rectangle {
+        y: 414px;
+        height: 66px;
+        background: #0d0e12eb;
+        Rectangle { height: 1px; y: 0; background: #ffffff14; }
+        if playing: Art {
+            x: 22px;
+            y: 1px + (65px - 44px) / 2;
+            width: 44px;
+            height: 44px;
+            r: 8px;
+            outline: #ffffff14;
+            img: thumb;
+        }
+        if !playing: Art {
+            x: 22px;
+            y: 1px + (65px - 44px) / 2;
+            width: 44px;
+            height: 44px;
+            r: 8px;
+            empty: #ffffff0a;
+            Eq { x: (44px - self.width) / 2; y: (44px - 15px) / 2; h: 15px; w: 2.5px; g: 0.4; gap: 2px; period: 1100ms; bar: #9fb4cf; }
+        }
+        // label 9px + gap 3 + 17px = 29px, centred
+        T {
+            x: 22px + 44px + 14px;
+            y: 1px + (65px - 29px) / 2;
+            height: 9px;
+            text: playing ? "NOW PLAYING" : "LISTENING";
+            font-size: 9px;
+            font-weight: 600;
+            letter-spacing: 0.2 * 9px;
+            color: playing ? K.ac : #9fb4cf;
+        }
+        HorizontalLayout {
+            x: 22px + 44px + 14px;
+            y: 1px + (65px - 29px) / 2 + 12px;
+            width: playing ? 800px - self.x - 22px - 14px - 13.5px : 800px - self.x - 22px;
+            height: 17px;
+            spacing: 0;
+            alignment: start;
+            T {
+                text: playing ? title : "Nothing recognised yet";
+                font-size: playing ? 17px : 16px;
+                font-weight: playing ? 600 : 500;
+                color: playing ? K.fg : #f3f4f699;
+                overflow: elide;
+                horizontal-stretch: 0;
+            }
+            if playing: T {
+                text: " — " + artist;
+                font-size: 17px;
+                font-weight: 500;
+                color: #f3f4f66b;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0;
+            }
+        }
+        if playing: Eq { x: 800px - 22px - self.width; y: (66px - 15px) / 2; h: 15px; w: 3px; g: 0.25; }
+        TouchArea { clicked => { go-now(); } }
+    }
+}
+
+export component AppWindow inherits Window {
+    width: 800px;
+    height: 480px;
+    background: #0a0b0e;
+    title: "Now Playing";
+    default-font-family: "Montserrat";
+
+    in property <int> screen;     // 0 now, 1 recently
+    in property <bool> have-np;   // first /nowplaying landed
+    in property <bool> playing;
+    in property <string> clock;
+    in property <image> cover;
+    in property <image> backdrop;
+    in property <image> thumb;
+    in property <string> np-title;
+    in property <string> np-artist;
+    in property <string> np-album;
+    in property <float> pct;
+    in property <string> elapsed;
+    in property <string> total;
+    in property <[Tile]> tiles;
+    in property <int> page;
+    in property <int> pages;
+    callback go(int);
+    callback swipe(length);
+
+    if have-np && screen == 0 && playing: NowScreen {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        cover: cover;
+        backdrop: backdrop;
+        title: np-title;
+        artist: np-artist;
+        album: np-album;
+        pct: pct;
+        elapsed: elapsed;
+        total: total;
+    }
+    // ponytail: the idle "Listening" screen is out of scope; NOW while idle shows a plain hint
+    if have-np && screen == 0 && !playing: T {
+        text: "Listening";
+        font-size: 30px;
+        font-weight: 700;
+        color: #eef1f5;
+        horizontal-alignment: center;
+    }
+    if have-np && screen == 1: RecentlyScreen {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        tiles: tiles;
+        page: page;
+        pages: pages;
+        playing: playing;
+        thumb: thumb;
+        title: np-title;
+        artist: np-artist;
+        go-now => { go(0); }
+        swipe(dx) => { swipe(dx); }
+    }
+    if have-np: Tabs {
+        x: 0;
+        y: 0;
+        screen: screen;
+        clock: clock;
+        go(s) => { go(s); }
+    }
+    if !have-np: T {
+        text: "Warming up";
+        font-size: 30px;
+        font-weight: 700;
+        color: #eef1f5;
+        horizontal-alignment: center;
+    }
+}
