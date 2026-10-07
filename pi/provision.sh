@@ -46,6 +46,9 @@ RestartSec=1
 [Install]
 WantedBy=multi-user.target
 UNIT
+# superseded by Nice/IO lines in the unit above (boot-tuning's old drop-in)
+rm -f /etc/systemd/system/np-slint.service.d/10-np-tuning-priority.conf
+rmdir /etc/systemd/system/np-slint.service.d 2>/dev/null || true
 systemctl daemon-reload
 systemctl disable --now np-kiosk.service np-http.service 2>/dev/null || true
 systemctl enable np-slint.service np-bridge.service np-splash.service
