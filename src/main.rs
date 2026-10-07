@@ -687,6 +687,7 @@ fn act(ui: &AppWindow, actions: &str) {
             ["page", n] => set_page(ui, n.parse().unwrap_or(0)),
             ["album", id] => open_album(ui, id.into()),
             ["busy"] => ui.set_busy(true),
+            ["recheck"] => recheck(ui),
             ["toast", name, level] => show_toast(ui, Knob { name: name.into(), level: level.parse().unwrap_or(0) }, false),
             ["banner"] => APP.with(|a| a.borrow_mut().beat = Some(Instant::now() - Duration::from_secs(10))),
             _ => {}
@@ -707,16 +708,33 @@ fn main() {
     let ui = AppWindow::new().unwrap();
     eprintln!("window created: {} ms after main", t0.elapsed().as_millis());
     unsafe { libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t) };
-    let img = ui.global::<Img>();
-    // box-shadow: 0 30px 70px -24px rgba(0,0,0,.85) on the 340 cover (spread -24 -> 292 box)
-    let set = |b: RgbaImage| Image::from_rgba8(buf(&b));
-    img.set_cover_shadow(set(shadow(292.0, 292.0, 12.0, 70.0, [0, 0, 0, 217])));
-    img.set_album_shadow(set(shadow(204.0, 204.0, 0.0, 50.0, [0, 0, 0, 217])));
-    img.set_toast_shadow(set(shadow(280.0, 59.0, 0.0, 50.0, [0, 0, 0, 204])));
-    img.set_knob(set(shadow(13.0, 13.0, 6.5, 6.0, [0, 0, 0, 128])));
-    img.set_glow(set(shadow(7.0, 7.0, 3.5, 8.0, [0x76, 0xcf, 0x8a, 255])));
-    img.set_boot_bg(set(glow(0.46)));
-    img.set_idle_bg(set(glow(0.38)));
+    ui.global::<Img>().set_boot_bg(Image::from_rgba8(buf(&glow(0.46)))); // the first frame needs only this
+    // the rest is ~0.1 s of CPU on the Pi: off the UI thread so the first frame isn't held up
+    std::thread::spawn({
+        let ui = ui.as_weak();
+        move || {
+            let b = [
+                // box-shadow: 0 30px 70px -24px rgba(0,0,0,.85) on the 340 cover (spread -24 -> 292 box)
+                shadow(292.0, 292.0, 12.0, 70.0, [0, 0, 0, 217]),
+                shadow(204.0, 204.0, 0.0, 50.0, [0, 0, 0, 217]),
+                shadow(280.0, 59.0, 0.0, 50.0, [0, 0, 0, 204]),
+                shadow(13.0, 13.0, 6.5, 6.0, [0, 0, 0, 128]),
+                shadow(7.0, 7.0, 3.5, 8.0, [0x76, 0xcf, 0x8a, 255]),
+                glow(0.38),
+            ]
+            .map(|i| buf(&i));
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                let [cover, album, toast, knob, dot, idle] = b.map(Image::from_rgba8);
+                let img = ui.global::<Img>();
+                img.set_cover_shadow(cover);
+                img.set_album_shadow(album);
+                img.set_toast_shadow(toast);
+                img.set_knob(knob);
+                img.set_glow(dot);
+                img.set_idle_bg(idle);
+            });
+        }
+    });
 
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
     let api = Api { agent, base: cfg.base, token: cfg.token };

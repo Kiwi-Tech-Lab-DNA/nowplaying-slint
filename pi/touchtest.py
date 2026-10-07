@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Touch-navigation test on the Pi: clones the panel as a uinput MT touchscreen, launches the app,
 # taps/swipes through the kiosk's navigation and SIGUSR1-snapshots each step into shots/.
-# Run as root from ~/poc/slint with the kiosk stopped.
-import os, signal, subprocess, time
+# Run as root with np-slint stopped (pi/locked.sh):  python3 touchtest.py /usr/local/bin/nowplaying-slint --config /etc/nowplaying/config.json
+import os, signal, subprocess, sys, time
 from evdev import UInput, AbsInfo, ecodes as e
 
 ax = lambda mx: AbsInfo(0, 0, mx, 0, 0, 0)
@@ -30,17 +30,24 @@ def swipe(x0, x1, y=240, n=12):
 
 time.sleep(1)  # let udev see the device before libinput enumerates
 os.makedirs('shots', exist_ok=True)
-app = subprocess.Popen(['./nowplaying-slint'], env={**os.environ, 'NP_FPS': '1'}, stderr=open('shots/touch.log', 'w'))
+app = subprocess.Popen(sys.argv[1:] or ['./nowplaying-slint'], env={**os.environ, 'NP_FPS': '1'}, stderr=open('shots/touch.log', 'w'))
 time.sleep(6)
+def drag(x, y0, y1, n=12):
+    touch([(x, y0 + (y1 - y0) * i // n) for i in range(n + 1)])
+
 steps = [('start', None),
          ('tap RECENTLY tab', lambda: touch([(330, 25)])),
          ('swipe left -> page 2', lambda: swipe(600, 250)),
          ('swipe right -> page 1', lambda: swipe(250, 600)),
+         ('tap first tile -> album', lambda: (touch([(142, 141)]), time.sleep(2))),
+         ('drag tracklist up', lambda: drag(600, 400, 150)),
+         ('tap back -> recently', lambda: touch([(100, 35)])),
          ('tap strip -> NOW', lambda: touch([(400, 450)])),
+         ('tap RE-CHECK (when playing)', lambda: touch([(400, 435)])),
          ('tap RECENTLY, then NOW tab', lambda: (touch([(330, 25)]), time.sleep(0.5), touch([(110, 25)])))]
 for name, act in steps:
     if act: act()
-    time.sleep(1.2)
+    time.sleep(0.4 if 'RE-CHECK' in name else 1.2)
     app.send_signal(signal.SIGUSR1); time.sleep(0.6)
     print(name, max((f for f in os.listdir('shots') if f[0].isdigit()), key=lambda f: int(f[:-4])))
 app.terminate(); app.wait(); ui.close()
