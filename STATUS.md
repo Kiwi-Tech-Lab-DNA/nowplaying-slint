@@ -39,7 +39,7 @@ by `fixtures/`). Pi frames come from `pi/touchtest.py` and SIGUSR1 snapshots of 
 ## Bridge (`np-bridge`, :8081)
 - [x] SSE `GET /events`, reconnects after 3 s [fake bridge on the desktop; live connection to the Pi's bridge (`ss`)]
 - [x] Knob toast, bright / gain / mode variants, 1.8 s, fade restarts per event, frosted [side-mode, side-gain;
-      fake-bridge run: bright 200 → 78 %]. Not yet seen with a physical knob turn
+      fake-bridge run: bright 200 → 78 %]. Physical knob turn on viz confirmed by Doug 2026-10-07
 - [x] Mode names: `/modes` at boot, 4 s throttle, forced past the end, re-render on change, fallback, "Look N"
       [fake bridge: level 20 of 15 → "Look 21", "21 / 15"]
 - [x] Mic-offline banner: armed by the first heartbeat, after 3 s of silence, slides in, above the toast
