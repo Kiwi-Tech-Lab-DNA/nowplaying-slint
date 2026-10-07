@@ -1,12 +1,14 @@
-// Slint port of the nowplaying kiosk (Now Playing + Recently Played).
-// One worker thread does all network + image work; the UI thread only sets properties.
+// Slint port of the nowplaying kiosk (~/Code/nowplaying-pi/index.html): every screen, the bridge's knob
+// toasts / mic banner / RE-CHECK. One worker thread polls the cloud and does the image work; album, mode-name,
+// bridge and RE-CHECK requests run on their own short threads. The UI thread only sets properties.
 use image::{imageops, imageops::FilterType, DynamicImage, RgbaImage};
-use serde::Deserialize;
-use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use serde::{de::DeserializeOwned, Deserialize};
+use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 slint::include_modules!();
@@ -17,11 +19,16 @@ type Buf = SharedPixelBuffer<Rgba8Pixel>;
 struct Config {
     base: String,
     token: String,
-    #[serde(default = "poll_ms")]
+    #[serde(default = "poll_ms", alias = "pollMs")]
     poll_ms: u64,
+    #[serde(default = "bridge")]
+    bridge: String, // bridge.py (np-bridge): SSE knob/heartbeat events + RE-CHECK relay
 }
 fn poll_ms() -> u64 {
     4000
+}
+fn bridge() -> String {
+    "http://127.0.0.1:8081".into()
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -42,21 +49,69 @@ struct Recent {
     id: Option<String>,
     cover_url: Option<String>,
 }
+#[derive(Deserialize, Clone, Default)]
+struct Album {
+    title: Option<String>,
+    artist: Option<String>,
+    cover_url: Option<String>,
+    #[serde(default)]
+    tracks: Vec<Track>,
+}
+#[derive(Deserialize, Clone)]
+struct Track {
+    number: Option<i64>,
+    title: Option<String>,
+    apple_id: Option<String>,
+    #[serde(default)]
+    heard: bool,
+}
+#[derive(Deserialize, Clone)]
+struct Knob {
+    name: String,
+    level: i64,
+}
+#[derive(Deserialize)]
+struct Modes {
+    modes: Option<Vec<String>>,
+}
 
 const PER_PAGE: usize = 8;
+
+#[derive(Clone)]
+struct Api {
+    agent: ureq::Agent,
+    base: String,
+    token: String,
+}
+impl Api {
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let s = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .and_then(|mut r| r.body_mut().read_to_string())
+            .map_err(|e| e.to_string())?;
+        serde_json::from_str(&s).map_err(|e| e.to_string())
+    }
+    fn image(&self, url: &str) -> Result<DynamicImage, String> {
+        // Cloudinary f_auto picks the format from Accept; keep it to formats we decode
+        let bytes = self.agent.get(url).header("Accept", "image/jpeg,image/png,image/webp").call()
+            .and_then(|mut r| r.body_mut().read_to_vec()).map_err(|e| e.to_string())?;
+        image::load_from_memory(&bytes).map_err(|e| e.to_string())
+    }
+}
 
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
 }
 
-fn fetch_image(agent: &ureq::Agent, url: &str) -> Result<DynamicImage, Box<dyn std::error::Error>> {
-    // Cloudinary f_auto picks the format from Accept; keep it to formats we decode
-    let bytes = agent.get(url).header("Accept", "image/jpeg,image/png,image/webp").call()?.body_mut().read_to_vec()?;
-    Ok(image::load_from_memory(&bytes)?)
-}
-
 fn buf(img: &RgbaImage) -> Buf {
     Buf::clone_from_slice(img.as_raw(), img.width(), img.height())
+}
+
+fn fit(img: &DynamicImage, s: u32) -> Buf {
+    buf(&img.resize_to_fill(s, s, FilterType::Lanczos3).to_rgba8())
 }
 
 /// CSS `.cover{background-size:cover}` on the 800x480 box, then
@@ -117,14 +172,42 @@ fn shadow(w: f32, h: f32, r: f32, b: f32, [cr, cg, cb, ca]: [u8; 4]) -> Buf {
     buf(&img)
 }
 
-enum Msg {
-    Np(Np),
-    Cover(Buf, Buf, Buf), // 340 cover, backdrop, 44 thumb
-    Page(Vec<(Option<Buf>, bool)>),
+/// `radial-gradient(120% 90% at 50% cy, rgba(120,150,190,.10) 0%, transparent 60%)` over #0a0b0e,
+/// at 1/4 scale (it's smooth; Slint scales it up)
+fn glow(cy: f32) -> Buf {
+    buf(&RgbaImage::from_fn(200, 120, |x, y| {
+        let (dx, dy) = (((x as f32 + 0.5) * 4.0 - 400.0) / 960.0, ((y as f32 + 0.5) * 4.0 - 480.0 * cy) / 432.0);
+        let a = 0.10 * (1.0 - dx.hypot(dy) / 0.6).max(0.0);
+        let mix = |bg: f32, c: f32| (bg + a * (c - bg)).round() as u8;
+        image::Rgba([mix(10.0, 120.0), mix(11.0, 150.0), mix(14.0, 190.0), 255])
+    }))
 }
 
-fn worker(cfg: Config, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>, send: impl Fn(Msg)) {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
+enum Msg {
+    Np(Np),
+    Cover(Option<(Buf, Buf, Buf)>), // 340 cover, backdrop, 44 thumb; None = no cover_url
+    Page(Vec<(Option<Buf>, bool)>),
+    Album(String, Option<Album>, Option<Buf>),
+    Modes(Vec<String>, Option<Knob>),
+    Knob(Knob),
+    Beat,
+}
+
+// what the UI-side helpers need to start requests and post results back
+struct Ctx {
+    api: Api,
+    bridge: String,
+    weak: slint::Weak<AppWindow>,
+    page: Arc<AtomicUsize>,
+    wake: mpsc::Sender<()>,
+}
+static CTX: OnceLock<Ctx> = OnceLock::new();
+
+fn post(m: Msg) {
+    let _ = CTX.get().unwrap().weak.upgrade_in_event_loop(move |ui| apply(&ui, m));
+}
+
+fn worker(api: Api, poll: u64, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>) {
     let mut np = Np::default();
     let mut cover_url: Option<String> = None;
     let mut tiles: HashMap<String, Buf> = HashMap::new(); // ponytail: unbounded, ~95 KB per tile, recent[] is capped server-side
@@ -132,29 +215,17 @@ fn worker(cfg: Config, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>, send: i
     let mut next = Instant::now();
     loop {
         if Instant::now() >= next {
-            next = Instant::now() + Duration::from_millis(cfg.poll_ms);
-            let r = agent
-                .get(format!("{}/nowplaying", cfg.base))
-                .header("Authorization", format!("Bearer {}", cfg.token))
-                .call()
-                .and_then(|mut r| r.body_mut().read_to_string())
-                .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<Np>(&s).map_err(|e| e.to_string()));
-            match r {
+            next = Instant::now() + Duration::from_millis(poll);
+            match api.get::<Np>("/nowplaying") {
                 Ok(d) => {
                     np = d;
-                    send(Msg::Np(np.clone()));
+                    post(Msg::Np(np.clone()));
                     if np.cover_url != cover_url && np.state == "playing" {
                         cover_url = np.cover_url.clone();
-                        if let Some(u) = &cover_url {
-                            match fetch_image(&agent, u) {
-                                Ok(img) => send(Msg::Cover(
-                                    buf(&img.resize_to_fill(340, 340, FilterType::Lanczos3).to_rgba8()),
-                                    buf(&backdrop(&img)),
-                                    buf(&img.resize_to_fill(44, 44, FilterType::Lanczos3).to_rgba8()),
-                                )),
-                                Err(e) => eprintln!("cover: {e}"),
-                            }
+                        match cover_url.as_deref().map(|u| api.image(u)) {
+                            Some(Ok(img)) => post(Msg::Cover(Some((fit(&img, 340), buf(&backdrop(&img)), fit(&img, 44))))),
+                            Some(Err(e)) => eprintln!("cover: {e}"),
+                            None => post(Msg::Cover(None)),
                         }
                     }
                 }
@@ -172,7 +243,7 @@ fn worker(cfg: Config, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>, send: i
             );
             if key != sent_key {
                 sent_key = key;
-                send(Msg::Page(
+                post(Msg::Page(
                     visible
                         .iter()
                         .map(|t| (t.cover_url.as_ref().and_then(|u| tiles.get(u)).cloned(), cur.is_some() && t.id == cur))
@@ -191,9 +262,7 @@ fn worker(cfg: Config, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>, send: i
                 break;
             }
             let got: Vec<_> = std::thread::scope(|s| {
-                let hs: Vec<_> = batch.iter().map(|u| s.spawn(|| {
-                    fetch_image(&agent, u).map(|img| buf(&img.resize_to_fill(154, 154, FilterType::Lanczos3).to_rgba8())).map_err(|e| e.to_string())
-                })).collect();
+                let hs: Vec<_> = batch.iter().map(|u| s.spawn(|| api.image(u).map(|img| fit(&img, 154)))).collect();
                 hs.into_iter().map(|h| h.join().unwrap()).collect()
             });
             let mut failed = false;
@@ -211,9 +280,50 @@ fn worker(cfg: Config, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>, send: i
     }
 }
 
+/// bridge.py's SSE stream: knob events -> toast, heartbeats -> mic banner. Reconnects like EventSource.
+fn bridge_events(url: String) {
+    let agent: ureq::Agent = ureq::Agent::config_builder().build().into(); // no timeout: it's a stream
+    loop {
+        if let Ok(r) = agent.get(format!("{url}/events")).call() {
+            for line in std::io::BufReader::new(r.into_body().into_reader()).lines() {
+                let Ok(line) = line else { break };
+                let Some(Ok(v)) = line.strip_prefix("data:").map(|d| serde_json::from_str::<serde_json::Value>(d.trim())) else { continue };
+                match v["type"].as_str() {
+                    Some("knob") => { if let Ok(k) = serde_json::from_value(v) { post(Msg::Knob(k)); } }
+                    Some("heartbeat") => post(Msg::Beat),
+                    _ => {}
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3)); // EventSource's default retry
+    }
+}
+
+// UI-thread state (the kiosk's globals)
+struct App {
+    np: Np,
+    at: Instant, // when np landed: the progress anchor (position_s advances by wall clock)
+    album_id: Option<String>,
+    album: Option<Album>,
+    busy: bool,
+    modes: Vec<String>,
+    modes_at: Option<Instant>,
+    toast: Timer,
+    beat: Option<Instant>,
+}
 thread_local! {
-    // last snapshot + when it landed: the progress anchor (np.position_s advances by wall clock)
-    static LIVE: RefCell<(Np, Instant)> = RefCell::new((Np::default(), Instant::now()));
+    static APP: RefCell<App> = RefCell::new(App {
+        np: Np::default(),
+        at: Instant::now(),
+        album_id: None,
+        album: None,
+        busy: false,
+        // fallback until /modes answers (the kiosk's seed list)
+        modes: ["Mountain", "Blade", "Bruce", "Bumble", "Moonman", "Snoopy", "Zilla", "Lyrics"].map(String::from).to_vec(),
+        modes_at: None,
+        toast: Timer::default(),
+        beat: None,
+    });
 }
 
 fn fmt(s: f64) -> String {
@@ -237,23 +347,131 @@ extern "C" fn on_usr1(_: libc::c_int) {
     SHOT.store(true, Ordering::Relaxed);
 }
 
-// per-tick light update: progress + clock only (kiosk tick(), every 250 ms)
+// per-tick light update (kiosk tick(), every 250 ms): clock, mic banner, progress
 fn tick(ui: &AppWindow) {
     if SHOT.swap(false, Ordering::Relaxed) {
         shot(ui, &format!("shots/{}.png", now_ms()));
     }
     ui.set_clock(clock().into());
-    LIVE.with(|l| {
-        let (np, at) = &*l.borrow();
-        if np.state != "playing" {
+    APP.with(|a| {
+        let a = a.borrow();
+        // EAR_TIMEOUT_MS = 3000, matches Board 2 firmware; armed only once the ear has been heard
+        let off = a.beat.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
+        if off && !ui.get_banner_on() {
+            ui.invoke_banner_restart();
+        }
+        ui.set_banner_on(off);
+        let np = &a.np;
+        if ui.get_screen() != 0 || np.state != "playing" {
             return;
         }
-        let mut e = np.position_s.unwrap_or(0.0) + at.elapsed().as_secs_f64();
+        let mut e = np.position_s.unwrap_or(0.0) + a.at.elapsed().as_secs_f64(); // counts up even with no duration
         if let Some(d) = np.duration_s {
             e = e.min(d);
-            ui.set_pct(if d > 0.0 { (e / d) as f32 } else { 0.0 });
+            ui.set_pct(if d > 0.0 { (e / d).min(1.0) as f32 } else { 0.0 });
         }
         ui.set_elapsed(fmt(e).into());
+    });
+}
+
+fn go(ui: &AppWindow, s: i32) {
+    ui.set_screen(s);
+    if s != 2 {
+        APP.with(|a| a.borrow_mut().album_id = None);
+    }
+    tick(ui);
+}
+
+fn open_album(ui: &AppWindow, id: String) {
+    ui.set_screen(2);
+    ui.set_album_state(0); // "Loading…" frame right away
+    APP.with(|a| {
+        let mut a = a.borrow_mut();
+        a.album_id = Some(id.clone());
+        a.album = None;
+    });
+    let api = CTX.get().unwrap().api.clone();
+    std::thread::spawn(move || {
+        // /album has no `ok` field: a miss is 200 {tracks:[]}; ok is derived from the tracklist in apply
+        let al = api.get::<Album>(&format!("/album/{id}")).map_err(|e| eprintln!("album: {e}")).ok();
+        let cover = al.as_ref().and_then(|a| a.cover_url.as_deref()).and_then(|u| api.image(u).ok()).map(|i| fit(&i, 248));
+        post(Msg::Album(id, al, cover));
+    });
+}
+
+fn album_rows(ui: &AppWindow) {
+    APP.with(|a| {
+        let a = a.borrow();
+        let Some(al) = &a.album else { return };
+        let cur = if a.np.state == "playing" { a.np.track_id.clone() } else { None };
+        let rows: Vec<Row> = al.tracks.iter().map(|t| Row {
+            num: t.number.map(|n| n.to_string()).unwrap_or_default().into(),
+            title: t.title.clone().unwrap_or_default().into(),
+            heard: t.heard,
+            cur: cur.is_some() && t.apple_id == cur,
+        }).collect();
+        ui.set_album_rows(ModelRc::new(VecModel::from(rows)));
+    });
+}
+
+fn recheck(ui: &AppWindow) {
+    if APP.with(|a| std::mem::replace(&mut a.borrow_mut().busy, true)) {
+        return;
+    }
+    ui.set_busy(true);
+    let url = format!("{}/recheck", CTX.get().unwrap().bridge);
+    std::thread::spawn(move || {
+        let _ = ureq::post(&url).send_empty(); // relay the tap to the ear; it re-ingests
+    });
+    let ui = ui.as_weak();
+    Timer::single_shot(Duration::from_millis(1600), move || {
+        APP.with(|a| a.borrow_mut().busy = false);
+        ui.unwrap().set_busy(false);
+    });
+}
+
+/// Refresh the mode names from the cloud's /modes (throttled to 4 s unless forced); `ev` re-renders that toast if they changed
+fn load_modes(force: bool, ev: Option<Knob>) {
+    let go = APP.with(|a| {
+        let mut a = a.borrow_mut();
+        if !force && a.modes_at.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+            return false;
+        }
+        a.modes_at = Some(Instant::now());
+        true
+    });
+    if go {
+        let api = CTX.get().unwrap().api.clone();
+        std::thread::spawn(move || {
+            // null / empty / error: keep the last-known names
+            if let Ok(Modes { modes: Some(m) }) = api.get::<Modes>("/modes") && !m.is_empty() {
+                post(Msg::Modes(m, ev));
+            }
+        });
+    }
+}
+
+fn show_toast(ui: &AppWindow, ev: Knob, fresh: bool) {
+    let kind = match ev.name.as_str() { "bright" => 0, "gain" => 1, _ => 2 };
+    let pct = (ev.level.clamp(0, 255) as f64 / 255.0 * 100.0).round();
+    if kind == 2 && !fresh {
+        // past the known looks means the cycle grew: bypass the throttle
+        load_modes(APP.with(|a| ev.level >= a.borrow().modes.len() as i64), Some(ev.clone()));
+    }
+    APP.with(|a| {
+        let a = a.borrow();
+        let n = a.modes.len();
+        ui.set_toast_kind(kind);
+        ui.set_toast_pct((pct / 100.0) as f32);
+        ui.set_toast_meta(if kind == 2 { format!("{} / {n}", ev.level + 1) } else { format!("{pct}%") }.into());
+        let name = usize::try_from(ev.level).ok().and_then(|i| a.modes.get(i)).cloned();
+        ui.set_toast_name(name.unwrap_or_else(|| format!("Look {}", ev.level + 1)).into());
+        ui.set_toast_count(n as i32);
+        ui.set_toast_index(ev.level as i32);
+        ui.set_toast_on(true);
+        ui.invoke_toast_restart();
+        let w = ui.as_weak();
+        a.toast.start(TimerMode::SingleShot, Duration::from_millis(1800), move || w.unwrap().set_toast_on(false));
     });
 }
 
@@ -272,26 +490,64 @@ fn apply(ui: &AppWindow, m: Msg) {
             let pages = np.recent.len().div_ceil(PER_PAGE).max(1) as i32;
             ui.set_pages(pages);
             if ui.get_page() >= pages {
-                ui.set_page(pages - 1);
+                set_page(ui, pages - 1);
             }
             // idle -> mosaic, only on the stop transition / boot (a manual tap onto NOW isn't snapped back)
             if ui.get_screen() == 0 && !playing && (was || first) {
                 ui.set_screen(1);
             }
-            LIVE.with(|l| *l.borrow_mut() = (np, Instant::now()));
+            APP.with(|a| {
+                let mut a = a.borrow_mut();
+                a.np = np;
+                a.at = Instant::now();
+            });
+            album_rows(ui); // the playing track may have changed
             tick(ui);
         }
-        Msg::Cover(c, b, t) => {
-            ui.set_cover(Image::from_rgba8(c));
-            ui.set_backdrop(Image::from_rgba8(b));
-            ui.set_thumb(Image::from_rgba8(t));
+        Msg::Cover(c) => {
+            let (c, b, t) = c.map(|(c, b, t)| (Image::from_rgba8(c), Image::from_rgba8(b), Image::from_rgba8(t))).unwrap_or_default();
+            ui.set_cover(c);
+            ui.set_backdrop(b);
+            ui.set_thumb(t);
         }
         Msg::Page(v) => {
             let tiles: Vec<Tile> =
                 v.into_iter().map(|(b, cur)| Tile { img: b.map(Image::from_rgba8).unwrap_or_default(), cur }).collect();
             ui.set_tiles(ModelRc::new(VecModel::from(tiles)));
         }
+        Msg::Album(id, al, cover) => {
+            if ui.get_screen() != 2 || APP.with(|a| a.borrow().album_id.as_deref() != Some(&id)) {
+                return; // navigated away (or to another album) meanwhile
+            }
+            let al = al.unwrap_or_default(); // fetch error -> {ok:false}
+            ui.set_album_state(if al.tracks.is_empty() { 2 } else { 1 });
+            ui.set_album_title(al.title.clone().unwrap_or_default().into());
+            ui.set_album_artist(al.artist.clone().unwrap_or_default().into());
+            ui.set_album_cover(cover.map(Image::from_rgba8).unwrap_or_default());
+            APP.with(|a| a.borrow_mut().album = Some(al));
+            album_rows(ui);
+        }
+        Msg::Modes(m, ev) => {
+            let changed = APP.with(|a| {
+                let mut a = a.borrow_mut();
+                let changed = a.modes != m;
+                a.modes = m;
+                changed
+            });
+            if let (true, Some(ev)) = (changed, ev) {
+                show_toast(ui, ev, true);
+            }
+        }
+        Msg::Knob(k) => show_toast(ui, k, false),
+        Msg::Beat => APP.with(|a| a.borrow_mut().beat = Some(Instant::now())),
     }
+}
+
+fn set_page(ui: &AppWindow, p: i32) {
+    ui.set_page(p);
+    let c = CTX.get().unwrap();
+    c.page.store(p as usize, Ordering::Relaxed);
+    let _ = c.wake.send(());
 }
 
 fn shot(ui: &AppWindow, path: &str) {
@@ -302,47 +558,86 @@ fn shot(ui: &AppWindow, path: &str) {
     }
 }
 
+/// NP_DO (compare.sh): the same actions its Chrome hook runs, comma-separated
+fn act(ui: &AppWindow, actions: &str) {
+    for a in actions.split(',') {
+        let p: Vec<&str> = a.split(':').collect();
+        match p[..] {
+            ["now"] => go(ui, 0),
+            ["recently"] => go(ui, 1),
+            ["page", n] => set_page(ui, n.parse().unwrap_or(0)),
+            ["album", id] => open_album(ui, id.into()),
+            ["busy"] => ui.set_busy(true),
+            ["toast", name, level] => show_toast(ui, Knob { name: name.into(), level: level.parse().unwrap_or(0) }, false),
+            ["banner"] => APP.with(|a| a.borrow_mut().beat = Some(Instant::now() - Duration::from_secs(10))),
+            _ => {}
+        }
+    }
+}
+
 fn main() {
     let t0 = Instant::now();
-    let path = std::env::var("NP_CONFIG").unwrap_or_else(|_| "config.json".into());
+    // config: --config PATH, else $NP_CONFIG, else ./config.json
+    let args: Vec<String> = std::env::args().collect();
+    let path = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1).cloned())
+        .or_else(|| std::env::var("NP_CONFIG").ok())
+        .unwrap_or_else(|| "config.json".into());
     let cfg: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
-        .expect("config.json: {base, token}");
+        .expect("config: {base, token, pollMs?, bridge?}");
 
     let ui = AppWindow::new().unwrap();
     eprintln!("window created: {} ms after main", t0.elapsed().as_millis());
     unsafe { libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t) };
+    let img = ui.global::<Img>();
     // box-shadow: 0 30px 70px -24px rgba(0,0,0,.85) on the 340 cover (spread -24 -> 292 box)
-    ui.global::<Shadows>().set_cover(Image::from_rgba8(shadow(292.0, 292.0, 12.0, 70.0, [0, 0, 0, 217])));
-    ui.global::<Shadows>().set_knob(Image::from_rgba8(shadow(13.0, 13.0, 6.5, 6.0, [0, 0, 0, 128])));
-    ui.global::<Shadows>().set_glow(Image::from_rgba8(shadow(7.0, 7.0, 3.5, 8.0, [0x76, 0xcf, 0x8a, 255])));
+    img.set_cover_shadow(Image::from_rgba8(shadow(292.0, 292.0, 12.0, 70.0, [0, 0, 0, 217])));
+    img.set_album_shadow(Image::from_rgba8(shadow(204.0, 204.0, 0.0, 50.0, [0, 0, 0, 217])));
+    img.set_toast_shadow(Image::from_rgba8(shadow(280.0, 59.0, 0.0, 50.0, [0, 0, 0, 204])));
+    img.set_knob(Image::from_rgba8(shadow(13.0, 13.0, 6.5, 6.0, [0, 0, 0, 128])));
+    img.set_glow(Image::from_rgba8(shadow(7.0, 7.0, 3.5, 8.0, [0x76, 0xcf, 0x8a, 255])));
+    img.set_boot_bg(Image::from_rgba8(glow(0.46)));
+    img.set_idle_bg(Image::from_rgba8(glow(0.38)));
+
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
+    let api = Api { agent, base: cfg.base, token: cfg.token };
     let page = Arc::new(AtomicUsize::new(0));
     let (wake_tx, wake_rx) = mpsc::channel();
+    CTX.set(Ctx { api: api.clone(), bridge: cfg.bridge.clone(), weak: ui.as_weak(), page: page.clone(), wake: wake_tx }).ok();
 
     ui.on_go({
         let ui = ui.as_weak();
-        move |s| ui.unwrap().set_screen(s)
+        move |s| go(&ui.unwrap(), s)
     });
     ui.on_swipe({
-        let (ui, page, wake) = (ui.as_weak(), page.clone(), wake_tx.clone());
+        let ui = ui.as_weak();
         move |dx| {
             let ui = ui.unwrap();
             let (p, n) = (ui.get_page(), ui.get_pages());
             let p = if dx < -40.0 && p < n - 1 { p + 1 } else if dx > 40.0 && p > 0 { p - 1 } else { return };
-            ui.set_page(p);
-            page.store(p as usize, Ordering::Relaxed);
-            let _ = wake.send(());
+            set_page(&ui, p);
         }
     });
-
-    let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        worker(cfg, page, wake_rx, move |m| {
-            let _ = weak.upgrade_in_event_loop(move |ui| apply(&ui, m));
-        })
+    ui.on_open({
+        let ui = ui.as_weak();
+        move |i| {
+            let ui = ui.unwrap();
+            let id = APP.with(|a| a.borrow().np.recent.get(ui.get_page() as usize * PER_PAGE + i as usize).and_then(|t| t.id.clone()));
+            if let Some(id) = id {
+                open_album(&ui, id);
+            }
+        }
+    });
+    ui.on_recheck({
+        let ui = ui.as_weak();
+        move || recheck(&ui.unwrap())
     });
 
-    let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), {
+    std::thread::spawn(move || worker(api, cfg.poll_ms, page, wake_rx));
+    std::thread::spawn(move || bridge_events(cfg.bridge));
+    load_modes(false, None);
+
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(250), {
         let ui = ui.as_weak();
         move || tick(&ui.unwrap())
     });
@@ -373,18 +668,30 @@ fn main() {
         })
         .ok();
 
-    // NP_SHOT=dir: snapshot both screens (now.png, recently.png) for the side-by-side, then keep running
     if let Ok(dir) = std::env::var("NP_SHOT") {
         let ui = ui.as_weak();
-        slint::Timer::single_shot(Duration::from_secs(8), move || {
-            let u = ui.unwrap();
-            u.set_screen(0);
-            slint::Timer::single_shot(Duration::from_secs(1), move || {
-                shot(&u, &format!("{dir}/now.png"));
-                u.set_screen(1);
-                slint::Timer::single_shot(Duration::from_secs(4), move || shot(&u, &format!("{dir}/recently.png")));
+        if let Ok(actions) = std::env::var("NP_DO") {
+            // compare.sh: run the actions once the app is up, snapshot to <dir>/do.png 1 s later, quit
+            slint::Timer::single_shot(Duration::from_secs(6), move || {
+                let u = ui.unwrap();
+                act(&u, &actions);
+                slint::Timer::single_shot(Duration::from_secs(1), move || {
+                    shot(&u, &format!("{dir}/do.png"));
+                    slint::quit_event_loop().ok();
+                });
             });
-        });
+        } else {
+            // snapshot both screens (now.png, recently.png), then keep running (pi/measure.sh)
+            slint::Timer::single_shot(Duration::from_secs(8), move || {
+                let u = ui.unwrap();
+                u.set_screen(0);
+                slint::Timer::single_shot(Duration::from_secs(1), move || {
+                    shot(&u, &format!("{dir}/now.png"));
+                    u.set_screen(1);
+                    slint::Timer::single_shot(Duration::from_secs(4), move || shot(&u, &format!("{dir}/recently.png")));
+                });
+            });
+        }
     }
 
     ui.run().unwrap();

@@ -1,24 +1,38 @@
-// Port of ~/Code/nowplaying-pi/index.html (Now Playing + Recently Played) at 800x480.
+// Port of ~/Code/nowplaying-pi/index.html at 800x480: every screen, the knob toast and the mic banner.
 // Coordinates come straight from the kiosk's CSS box model; comments name the CSS they mirror.
 import "../fonts/Montserrat-Medium.ttf";
 import "../fonts/Montserrat-SemiBold.ttf";
 import "../fonts/Montserrat-Bold.ttf";
+import "../fonts/MontserratTnum-Medium.ttf";   // fonts/tnum.py: font-variant-numeric:tabular-nums
+import "../fonts/MontserratTnum-Bold.ttf";
+import "../fonts/DejaVuSansMono.ttf";          // the Pi's ui-monospace
 
 global K {
     out property <color> ac: #00c8e6;           // oklch(0.76 0.145 212)
     out property <color> fg: #f3f4f6;
     // Montserrat's natural line height is 1.219em; Slint's factor is relative to that, CSS's to font-size
     out property <float> lh: 1 / 1.219;
+    out property <string> tnum: "Montserrat Tnum";
+    // @keyframes breathe: opacity .5 <-> 1, ease-in-out (cosine)
+    public pure function breathe(period: duration) -> float {
+        return 0.75 - 0.25 * Math.cos(Math.mod(animation-tick() / period, 1) * 360deg);
+    }
 }
 
-// pre-rendered box-shadows (main.rs shadow()): femtovg's drop-shadow blur misrenders on VC4
-export global Shadows {
-    in property <image> cover;   // 292 box + 70 padding
-    in property <image> knob;    // 13 + 6
-    in property <image> glow;    // 7 + 8
+// Rust-rendered images: box-shadows (femtovg's drop-shadow blur misrenders on VC4), the radial glows,
+// and the frosted backgrounds that stand in for backdrop-filter.
+export global Img {
+    in property <image> cover-shadow;   // 292 box + 70 padding
+    in property <image> album-shadow;   // 204 box + 50 padding
+    in property <image> knob;           // 13 + 6
+    in property <image> glow;           // 7 + 8
+    in property <image> toast-shadow;   // 320x(79|99) -> 280x(39|59) box + 50 padding
+    in property <image> boot-bg;        // radial-gradient at 50% 46%
+    in property <image> idle-bg;        // radial-gradient at 50% 38%
 }
 
 export struct Tile { img: image, cur: bool }
+export struct Row { num: string, title: string, heard: bool, cur: bool }
 
 // CSS: line-height:1 text box; the glyphs sit centred in a box exactly font-size tall
 component T inherits Text {
@@ -27,25 +41,87 @@ component T inherits Text {
     vertical-alignment: center;
 }
 
-// three bars, CSS @keyframes eq: scaleY .35 <-> 1, .9s ease-in-out, staggered by `g`
+// a 24x24-viewbox SVG icon (stroke only, round caps); `sw` is the SVG stroke-width
+component Icon inherits Path {
+    in property <float> sw: 2;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke-width: self.width * sw / 24;
+    stroke-line-cap: round;
+    fill: transparent;
+}
+
+// touch: a tap is a release within 15 px of the press (Chrome's touch slop); every release reports its dx
+component Tap inherits TouchArea {
+    callback tapped(length, length);
+    callback swiped(length);
+    pointer-event(ev) => {
+        if (ev.kind == PointerEventKind.up) {
+            swiped(self.mouse-x - self.pressed-x);
+            if (Math.abs(self.mouse-x - self.pressed-x) < 15px && Math.abs(self.mouse-y - self.pressed-y) < 15px) {
+                tapped(self.pressed-x, self.pressed-y);
+            }
+        }
+    }
+}
+
+// CSS @keyframes eq: scaleY .35 <-> 1, ease-in-out, one bar per entry of `delays` (seconds of phase lead)
 component Eq {
     in property <length> h;
     in property <length> w;
-    in property <float> g;
+    in property <[float]> delays;
     in property <duration> period: 900ms;
     in property <color> bar: K.ac;
-    in property <int> n: 3;
     in property <length> gap: 2.5px;
-    width: w * n + gap * (n - 1);
+    in property <length> radius: 2px;
+    width: w * delays.length + gap * (delays.length - 1);
     height: h;
-    for i in n: Rectangle {
+    for d[i] in delays: Rectangle {
         x: i * (w + gap);
         width: w;
-        property <float> t: Math.mod(animation-tick() / period + i * g * 1000ms / period, 1);
+        property <float> t: Math.mod(animation-tick() / period + d * 1000ms / period, 1);
         height: h * (0.35 + 0.65 * (0.5 - 0.5 * Math.cos(t * 360deg)));
         y: h - self.height;
         background: bar;
-        border-radius: 2px;
+        border-radius: radius;
+    }
+}
+
+// CSS spinner: a round `bw` border, only border-top coloured (a 90° arc), rotating once per `period`
+component Spinner {
+    in property <length> size;
+    in property <length> bw: 2px;
+    in property <duration> period;
+    in property <color> track;
+    in property <color> arc: K.ac;
+    width: size;
+    height: size;
+    Rectangle {
+        border-radius: size / 2;
+        border-width: bw;
+        border-color: track;
+    }
+    Path {
+        width: size;
+        height: size;
+        viewbox-width: size / 1px;
+        viewbox-height: size / 1px;
+        stroke: arc;
+        stroke-width: bw;
+        property <angle> a: Math.mod(animation-tick() / period, 1) * 360deg - 135deg;
+        property <float> r: (size - bw) / 2 / 1px;
+        property <float> o: size / 2 / 1px;
+        MoveTo {
+            x: o + r * Math.cos(a);
+            y: o + r * Math.sin(a);
+        }
+        ArcTo {
+            x: o + r * Math.cos(a + 90deg);
+            y: o + r * Math.sin(a + 90deg);
+            radius-x: r;
+            radius-y: r;
+            sweep: true;
+        }
     }
 }
 
@@ -53,36 +129,36 @@ component Tab {
     in property <string> label;
     in property <bool> on;
     callback tap();
-    // CSS: column, gap 9: 18px text + 2px underline = 29px, centred in the 60px bar
+    callback swiped(length);
+    // CSS: column, gap 9: 18px text + 2px underline = 29px, centred in the 60px bar.
+    // No transitions: the kiosk rebuilds the DOM on every change, so its .3s transitions never run.
     VerticalLayout {
         spacing: 9px;
-        txt := T {
+        T {
             text: label;
             font-size: 18px;
             height: 18px;
             font-weight: 600;
             letter-spacing: 0.13 * 18px;
             color: on ? #f4f5f7 : #f3f4f661;     // rgba(243,244,246,0.38)
-            animate color { duration: 300ms; }
         }
         Rectangle {
             height: 2px;
-            Rectangle {
-                width: on ? parent.width : 0;     // transform:scaleX(0|1), origin centre
-                opacity: on ? 1 : 0;
-                animate width, opacity { duration: 300ms; easing: ease; }
-                border-radius: 2px;
-                background: K.ac;
-            }
+            border-radius: 2px;
+            background: on ? K.ac : transparent;
         }
     }
-    TouchArea { clicked => { tap(); } }
+    Tap {
+        tapped => { tap(); }
+        swiped(dx) => { swiped(dx); }
+    }
 }
 
 component Tabs {
     in property <int> screen;
     in property <string> clock;
     callback go(int);
+    callback swiped(length);
     width: 800px;
     height: 60px;
     HorizontalLayout {
@@ -90,11 +166,12 @@ component Tabs {
         y: 15.5px;
         spacing: 34px;
         alignment: start;
-        Tab { label: "NOW PLAYING"; on: screen == 0; tap => { go(0); } }
-        Tab { label: "RECENTLY PLAYED"; on: screen == 1; tap => { go(1); } }
+        Tab { label: "NOW PLAYING"; on: screen == 0; tap => { go(0); } swiped(dx) => { swiped(dx); } }
+        Tab { label: "RECENTLY PLAYED"; on: screen == 1; tap => { go(1); } swiped(dx) => { swiped(dx); } }
     }
     clk := T {
         text: clock;
+        font-family: K.tnum;
         font-size: 13px;
         height: 13px;
         font-weight: 500;
@@ -108,7 +185,7 @@ component Tabs {
         y: 30px - 3.5px - 8px;
         width: 23px;
         height: 23px;
-        source: Shadows.glow;   // box-shadow: 0 0 8px
+        source: Img.glow;   // box-shadow: 0 0 8px
     }
     Rectangle {
         width: 7px;
@@ -145,7 +222,118 @@ component Art {
     @children
 }
 
+// glass (backdrop-filter): `frost` is the blurred screen region at absolute (fx, fy), shown through
+// this element's rounded shape, with the translucent fill on top
+component Glass {
+    in property <image> frost;
+    in property <length> fx;
+    in property <length> fy;
+    in property <brush> fill;
+    in property <length> r;
+    in property <length> bw: 1px;
+    in property <brush> edge: #ffffff1a;
+    Rectangle {
+        border-radius: r;
+        clip: true;
+        Image {
+            x: fx - root.absolute-position.x;
+            y: fy - root.absolute-position.y;
+            source: frost;
+        }
+    }
+    Rectangle {
+        border-radius: r;
+        background: fill;
+        border-width: bw;
+        border-color: edge;
+    }
+    @children
+}
+
+// Warming up (idleScreenBoot): the column is 204.4 tall, centred in 480
+component BootScreen {
+    width: 800px;
+    height: 480px;
+    Image { width: 800px; height: 480px; source: Img.boot-bg; image-fit: fill; }
+    Spinner { x: 362px; y: 137.8px; size: 76px; period: 1400ms; track: #96b4dc24; }
+    T {
+        y: 253.8px;
+        height: 11px;
+        text: "NOW PLAYING";
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.24 * 11px;
+        color: #9fb4cf;
+        horizontal-alignment: center;
+    }
+    T {
+        y: 276.8px;
+        height: 33px;
+        text: "Warming up";
+        font-size: 30px;
+        font-weight: 700;
+        color: #eef1f5;
+        horizontal-alignment: center;
+    }
+    T {
+        y: 319.8px;
+        height: 22.4px;
+        text: "Connecting to the cloud…";
+        font-size: 16px;
+        font-weight: 500;
+        color: #f3f4f675;
+        horizontal-alignment: center;
+        opacity: K.breathe(2400ms);
+    }
+}
+
+// idleScreen: NOW selected while nothing plays. Column 265.8 tall, centred in 60..480
+component IdleScreen {
+    width: 800px;
+    height: 480px;
+    Image { width: 800px; height: 480px; source: Img.idle-bg; image-fit: fill; }
+    // @keyframes ring: scale .35 -> 1.7, opacity .55 -> 0, 2.8s ease-out, staggered .9s
+    for d in [0, 0.9, 1.8]: Rectangle {
+        property <float> t: Math.mod(animation-tick() / 2800ms + d / 2.8, 1);
+        property <float> e: 1 - Math.pow(1 - t, 1.7);   // ~ease-out
+        property <float> s: 0.35 + 1.35 * e;
+        x: 400px - 70px * s;
+        y: 207.1px - 70px * s;
+        width: 140px * s;
+        height: 140px * s;
+        border-radius: 70px * s;
+        border-width: 1px * s;
+        border-color: #96b4dc80;
+        opacity: 0.55 * (1 - e);
+    }
+    Eq { x: 384px; y: 192.1px; h: 30px; w: 5px; gap: 4px; radius: 3px; delays: [0, 0.35, 0.7, 0.5]; period: 1100ms; bar: #adc2dd; }
+    T {
+        y: 315.1px;
+        height: 33px;
+        text: "Listening";
+        font-size: 30px;
+        font-weight: 700;
+        color: #eef1f5;
+        horizontal-alignment: center;
+    }
+    T {
+        x: 220px;
+        y: 358.1px;
+        width: 360px;
+        text: "Play something in the room — I'll recognise it and show what's on.";
+        font-size: 16px;
+        font-weight: 500;
+        line-height-factor: 1.4 * K.lh;
+        color: #f3f4f675;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        vertical-alignment: top;
+    }
+}
+
 component NowScreen {
+    width: 800px;
+    height: 480px;
     in property <image> cover;
     in property <image> backdrop;
     in property <string> title;
@@ -154,8 +342,11 @@ component NowScreen {
     in property <float> pct;
     in property <string> elapsed;
     in property <string> total;
+    in property <bool> busy;
+    in property <image> frost;
+    callback recheck();
 
-    // backdrop: cover with blur(64px) saturate(1.3) scale(1.4) — blurred in Rust (see blur.rs)
+    // backdrop: cover with blur(64px) saturate(1.3) scale(1.4), blurred in Rust
     Image {
         width: 800px;
         height: 480px;
@@ -172,7 +363,7 @@ component NowScreen {
         y: 100px + 24px + 30px - 70px;
         width: 432px;
         height: 432px;
-        source: Shadows.cover;
+        source: Img.cover-shadow;
     }
     Art {
         x: 40px;
@@ -195,7 +386,7 @@ component NowScreen {
             spacing: 9px;
             height: 13px;
             alignment: start;
-            Eq { h: 13px; w: 3px; g: 0.3; }
+            Eq { h: 13px; w: 3px; delays: [0, 0.3, 0.6]; }
             T {
                 text: "NOW PLAYING";
                 font-size: 11px;
@@ -205,17 +396,27 @@ component NowScreen {
             }
         }
         Rectangle { height: 14px; }
-        T {
-            text: title;
-            font-size: 44px;
-            font-weight: 700;
-            letter-spacing: -0.01 * 44px;
-            color: #fbfbfd;
-            line-height-factor: 1.04 * K.lh;
-            wrap: word-wrap;
-            overflow: clip;               // -webkit-line-clamp: 2 (ponytail: clips, no ellipsis; Slint's wrap+elide drops to 1 line)
-            max-height: 2 * 1.04 * 44px + 1px;
-            vertical-alignment: top;
+        // -webkit-line-clamp: 2. Slint only keeps a wrapped line if its natural (1.219em) height fits, so the
+        // text box gets that slack, inside a wrapper that's as tall as CSS's 2 line boxes
+        Rectangle {
+            height: min(ttl.preferred-height - 1.04 * 44px, 2 * 1.04 * 44px);
+            ttl := T {
+                x: 0;
+                width: parent.width;
+                // ponytail: Slint 1.18's elide also drops a first line whose glyph box pokes above the box (line-height
+                // < natural); a leading empty paragraph, shifted up one line, takes that hit instead
+                y: -1.04 * 44px;
+                height: 3 * 1.04 * 44px + 8px;
+                text: "\n" + title;
+                font-size: 44px;
+                font-weight: 700;
+                letter-spacing: -0.01 * 44px;
+                color: #fbfbfd;
+                line-height-factor: 1.04 * K.lh;
+                wrap: word-wrap;
+                overflow: elide;
+                vertical-alignment: top;
+            }
         }
         Rectangle { height: 12px; }
         T {
@@ -251,7 +452,7 @@ component NowScreen {
                 y: (5px - 13px) / 2 + 2px - 6px;
                 width: 25px;
                 height: 25px;
-                source: Shadows.knob;
+                source: Img.knob;
             }
             Rectangle {
                 x: parent.width * pct - 6.5px;
@@ -268,6 +469,7 @@ component NowScreen {
             T {
                 x: 0;
                 text: elapsed;
+                font-family: K.tnum;
                 font-size: 13px;
                 font-weight: 500;
                 color: #f3f4f6b3;
@@ -275,6 +477,7 @@ component NowScreen {
             T {
                 x: parent.width - self.width;
                 text: total;
+                font-family: K.tnum;
                 font-size: 13px;
                 font-weight: 500;
                 color: #f3f4f666;
@@ -282,42 +485,51 @@ component NowScreen {
         }
     }
 
-    // RE-CHECK pill: bottom 26, padding 11/22, 1px border -> 37px tall
-    pill := Rectangle {
+    // RE-CHECK pill: bottom 26, padding 11/22, 1px border -> 37px tall; backdrop-filter: blur(14px)
+    Glass {
         y: 480px - 26px - 37px;
         height: 37px;
         x: (800px - self.width) / 2;
         width: row.preferred-width + 2px;
-        border-radius: 18.5px;
-        background: #12141ab8;
-        border-width: 1px;
-        border-color: #ffffff1a;
+        r: 18.5px;
+        fill: #12141ab8;
+        frost: frost;
+        fx: 200px;
+        fy: 380px;
         row := HorizontalLayout {
             padding-left: 22px;
             padding-right: 22px;
             spacing: 10px;
             alignment: center;
-            Rectangle {
+            if !busy: Rectangle {
                 width: 8px;
                 height: 8px;
                 y: (parent.height - 8px) / 2;
                 border-radius: 4px;
                 background: K.ac;
-                // @keyframes breathe: opacity .5 <-> 1, 1.8s ease-in-out
-                opacity: 0.75 - 0.25 * Math.cos(Math.mod(animation-tick() / 1800ms, 1) * 360deg);
+                opacity: K.breathe(1800ms);
+            }
+            if busy: Spinner {
+                y: (parent.height - 13px) / 2;
+                size: 13px;
+                period: 700ms;
+                track: #ffffff40;
             }
             T {
-                text: "RE-CHECK";
+                text: busy ? "RE-CHECKING…" : "RE-CHECK";
                 font-size: 13px;
                 font-weight: 600;
                 letter-spacing: 0.16 * 13px;
                 color: #eceef2;
             }
         }
+        Tap { tapped => { recheck(); } }
     }
 }
 
 component RecentlyScreen {
+    width: 800px;
+    height: 480px;
     in property <[Tile]> tiles;
     in property <int> page;
     in property <int> pages;
@@ -325,17 +537,11 @@ component RecentlyScreen {
     in property <image> thumb;
     in property <string> title;
     in property <string> artist;
+    in property <image> frost;
+    in property <image> badge-frost;
     callback go-now();
+    callback open(int);
     callback swipe(length);
-
-    // swipe paging: CSS touchend dx < -40 / > 40
-    TouchArea {
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.up) {
-                swipe(self.mouse-x - self.pressed-x);
-            }
-        }
-    }
 
     // grid 4x154 + 3x18 = 670 wide, 2 rows + gap 16 + dots = 347 tall, centred in 60..414
     for t[i] in tiles: Art {
@@ -347,20 +553,25 @@ component RecentlyScreen {
         outline: #ffffff0f;
         img: t.img;
         empty: #ffffff08;
-        if t.cur: Rectangle {
-            // eq badge: top/right 8, padding 4, 3 bars of 2.5 with 2px gaps
+        // eq badge: top/right 8, padding 4, 3 bars of 2.5 with 2px gaps; backdrop-filter: blur(4px)
+        if t.cur: Glass {
             x: 154px - 8px - self.width;
             y: 8px;
             width: 3 * 2.5px + 2 * 2px + 8px;
             height: 11px + 8px;
-            border-radius: 6px;
-            background: #00000073;
-            Eq { x: 4px; y: 4px; h: 11px; w: 2.5px; g: 0.35; gap: 2px; }
+            r: 6px;
+            bw: 0;
+            fill: #00000073;
+            frost: badge-frost;
+            fx: parent.absolute-position.x + 154px - 8px - self.width;
+            fy: parent.absolute-position.y + 8px;
+            Eq { x: 4px; y: 4px; h: 11px; w: 2.5px; delays: [0, 0.35, 0.7]; gap: 2px; }
         }
     }
     if tiles.length == 0: T {
         x: 65px;
         y: 63.5px;
+        height: 18.3px;
         text: "Nothing recently played";
         font-size: 15px;
         font-weight: 500;
@@ -377,12 +588,32 @@ component RecentlyScreen {
             background: i == page ? #f3f4f6d9 : #f3f4f647;
         }
     }
+    // swipe paging (touchend dx < -40 / > 40) and tile taps, hit-tested on the grid
+    Tap {
+        y: 60px;
+        height: 354px;
+        swiped(dx) => { swipe(dx); }
+        tapped(x, y) => {
+            if (x >= 65px && y >= 3.5px && Math.mod((x - 65px) / 1px, 172) < 154 && Math.mod((y - 3.5px) / 1px, 172) < 154) {
+                if (floor((x - 65px) / 172px) < 4 && floor((y - 3.5px) / 172px) < 2) {
+                    open(floor((y - 3.5px) / 172px) * 4 + floor((x - 65px) / 172px));
+                }
+            }
+        }
+    }
 
-    // bottom strip: 66px, border-top 1px
-    Rectangle {
+    // bottom strip: 66px, border-top 1px; backdrop-filter: blur(16px)
+    Glass {
+        x: 0;
         y: 414px;
+        width: 800px;
         height: 66px;
-        background: #0d0e12eb;
+        r: 0;
+        bw: 0;
+        fill: #0d0e12eb;
+        frost: frost;
+        fx: 0;
+        fy: 414px;
         Rectangle { height: 1px; y: 0; background: #ffffff14; }
         if playing: Art {
             x: 22px;
@@ -400,7 +631,7 @@ component RecentlyScreen {
             height: 44px;
             r: 8px;
             empty: #ffffff0a;
-            Eq { x: (44px - self.width) / 2; y: (44px - 15px) / 2; h: 15px; w: 2.5px; g: 0.4; gap: 2px; period: 1100ms; bar: #9fb4cf; }
+            Eq { x: (44px - self.width) / 2; y: (44px - 15px) / 2; h: 15px; w: 2.5px; delays: [0, 0.4, 0.7]; gap: 2px; period: 1100ms; bar: #9fb4cf; }
         }
         // label 9px + gap 3 + 17px = 29px, centred
         T {
@@ -438,8 +669,298 @@ component RecentlyScreen {
                 min-width: 0;
             }
         }
-        if playing: Eq { x: 800px - 22px - self.width; y: (66px - 15px) / 2; h: 15px; w: 3px; g: 0.25; }
-        TouchArea { clicked => { go-now(); } }
+        if playing: Eq { x: 800px - 22px - self.width; y: (66px - 15px) / 2; h: 15px; w: 3px; delays: [0, 0.25, 0.5]; }
+        Tap {
+            tapped => { go-now(); }
+            swiped(dx) => { swipe(dx); }
+        }
+    }
+}
+
+// albumScreen: 300px panel (padding 26, border-right) + a scrolling track list (padding 18/22, 46px rows)
+component AlbumScreen {
+    width: 800px;
+    height: 480px;
+    in property <int> state;    // 1 tracklist, 2 unavailable
+    in property <string> title;
+    in property <string> artist;
+    in property <image> cover;
+    in property <[Row]> rows;
+    callback back();
+
+    Rectangle {
+        width: 300px;
+        x: 0;
+        background: #ffffff04;
+        Rectangle { x: 299px; width: 1px; background: #ffffff0f; }
+    }
+    Icon {
+        x: 26px;
+        y: 26px;
+        width: 18px;
+        height: 18px;
+        sw: 2.2;
+        stroke: #f3f4f6b3;
+        commands: "M15 18 L9 12 L15 6";
+    }
+    T {
+        x: 52px;
+        y: 26px;
+        height: 18px;
+        text: "RECENTLY PLAYED";
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.16 * 12px;
+        color: #f3f4f699;
+    }
+    Tap {
+        x: 26px;
+        y: 26px;
+        width: 26px + 168px;
+        height: 18px;
+        tapped => { back(); }
+    }
+    // box-shadow 0 24px 50px -22px rgba(0,0,0,.85): a 204 box, offset 24, blur 50
+    Image {
+        x: 26px + 22px - 50px;
+        y: 68px + 22px + 24px - 50px;
+        width: 304px;
+        height: 304px;
+        source: Img.album-shadow;
+    }
+    Art {
+        x: 26px;
+        y: 68px;
+        width: 248px;
+        height: 248px;
+        r: 12px;
+        img: cover;
+        empty: #0e0f12;   // CSS paints no box-shadow under the box: with no cover it's the panel colour
+    }
+    VerticalLayout {
+        x: 26px;
+        y: 336px;
+        width: 248px;
+        height: self.preferred-height;
+        alignment: start;
+        T {
+            text: title;
+            font-size: 24px;
+            font-weight: 700;
+            color: #fbfbfd;
+            line-height-factor: 1.12 * K.lh;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+        Rectangle { height: 6px; }
+        T {
+            text: artist;
+            font-size: 15px;
+            height: artist == "" ? 0 : 1.2 * 15px;
+            font-weight: 600;
+            color: K.ac;
+            wrap: word-wrap;
+        }
+        Rectangle { height: 14px; }
+        T {
+            text: state == 1 ? rows.length + " TRACKS" : "";
+            font-family: "DejaVu Sans Mono";
+            font-size: 12px;
+            height: 12px;
+            font-weight: 400;
+            letter-spacing: 0.08 * 12px;
+            color: #f3f4f666;
+        }
+    }
+
+    if state == 1: Flickable {
+        x: 300px;
+        width: 500px;
+        height: 480px;
+        content-height: 36px + rows.length * 46px;
+        for r[i] in rows: Rectangle {
+            x: 22px;
+            y: 18px + i * 46px;
+            width: 456px;
+            height: 46px;
+            border-radius: 9px;
+            background: r.cur ? #ffffff0f : transparent;
+            if r.cur: Eq { x: 16px + (26px - self.width) / 2; y: 16px; h: 14px; w: 2.5px; gap: 2px; delays: [0, 0.35, 0.7]; }
+            if !r.cur: T {
+                x: 16px;
+                width: 26px;
+                text: r.num;
+                font-family: K.tnum;
+                font-size: 15px;
+                font-weight: 500;
+                color: #f3f4f657;
+                horizontal-alignment: right;
+            }
+            heard := HorizontalLayout {
+                x: 456px - 16px - self.width;
+                width: r.heard ? self.preferred-width : 0;
+                visible: r.heard;
+                spacing: 6px;
+                alignment: center;
+                Icon {
+                    width: 13px;
+                    height: 13px;
+                    y: (46px - 13px) / 2;
+                    sw: 3;
+                    stroke: K.ac;
+                    commands: "M20 6 L9 17 L4 12";
+                }
+                T {
+                    text: "HEARD";
+                    font-size: 10px;
+                    font-weight: 600;
+                    letter-spacing: 0.12 * 10px;
+                    color: K.ac;
+                }
+            }
+            T {
+                x: 16px + 26px + 15px;
+                width: 456px - 16px - 16px - 26px - 15px - (r.heard ? heard.width + 15px : 0);
+                text: r.title;
+                font-size: 16px;
+                font-weight: r.cur ? 600 : 500;
+                color: r.cur ? #fbfbfd : #f3f4f6d1;
+                overflow: elide;
+            }
+        }
+    }
+    if state == 2: Icon {
+        x: 533px;
+        y: 270.5px;
+        width: 34px;
+        height: 34px;
+        sw: 1.6;
+        stroke: #f3f4f64d;
+        commands: "M3 12 A9 9 0 1 0 21 12 A9 9 0 1 0 3 12 M8 12 L16 12";
+    }
+    if state == 2: T {
+        x: 300px;
+        width: 500px;
+        y: 314.5px;
+        height: 15px;
+        text: "Tracklist unavailable";
+        font-size: 15px;
+        font-weight: 600;
+        color: #f3f4f680;
+        horizontal-alignment: center;
+    }
+}
+
+// knob toast: centred, bottom 30, 320 wide, padding 18/22; .18s fade-in restarted on every event
+component Toast {
+    width: 800px;
+    height: 480px;
+    in property <int> kind;     // 0 brightness, 1 gain, 2 mode
+    in property <string> meta;
+    in property <float> pct;
+    in property <string> name;
+    in property <int> count;
+    in property <int> index;
+    in property <duration> t0;
+    in property <image> frost;
+    property <length> h: kind == 2 ? 99px : 79px;
+    // translucent fill over a Rust-blurred copy of the screen behind it (backdrop-filter: blur(20px))
+    Image {
+        x: 240px + 20px - 50px;
+        y: 480px - 30px - h - 50px + 24px + 20px;
+        width: 280px + 100px;
+        height: h - 40px + 100px;
+        source: Img.toast-shadow;
+        image-fit: fill;
+    }
+    Glass {
+        x: 240px;
+        y: 480px - 30px - h;
+        width: 320px;
+        height: h;
+        r: 18px;
+        fill: #14161cdb;
+        frost: frost;
+        fx: 240px;
+        fy: 351px;
+        // header row: icon 20 + 11 + label, meta right
+        Icon {
+            x: 23px;
+            y: 19px;
+            width: 20px;
+            height: 20px;
+            stroke: #f3f4f6;
+            sw: kind == 2 ? 1.8 : 2;
+            commands: kind == 0
+                ? "M7.5 12 A4.5 4.5 0 1 0 16.5 12 A4.5 4.5 0 1 0 7.5 12 M12 2 L12 4 M12 20 L12 22 M4 12 L2 12 M22 12 L20 12 M5.6 5.6 L4.2 4.2 M19.8 19.8 L18.4 18.4 M18.4 5.6 L19.8 4.2 M4.2 19.8 L5.6 18.4"
+                : kind == 1
+                ? "M12 2 A3 3 0 0 1 15 5 L15 10 A3 3 0 0 1 9 10 L9 5 A3 3 0 0 1 12 2 Z M5 10 A7 7 0 0 0 19 10 M12 17 L12 22 M8 22 L16 22"
+                : "M4.5 3 L8.5 3 A1.5 1.5 0 0 1 10 4.5 L10 8.5 A1.5 1.5 0 0 1 8.5 10 L4.5 10 A1.5 1.5 0 0 1 3 8.5 L3 4.5 A1.5 1.5 0 0 1 4.5 3 Z M15.5 3 L19.5 3 A1.5 1.5 0 0 1 21 4.5 L21 8.5 A1.5 1.5 0 0 1 19.5 10 L15.5 10 A1.5 1.5 0 0 1 14 8.5 L14 4.5 A1.5 1.5 0 0 1 15.5 3 Z M4.5 14 L8.5 14 A1.5 1.5 0 0 1 10 15.5 L10 19.5 A1.5 1.5 0 0 1 8.5 21 L4.5 21 A1.5 1.5 0 0 1 3 19.5 L3 15.5 A1.5 1.5 0 0 1 4.5 14 Z M15.5 14 L19.5 14 A1.5 1.5 0 0 1 21 15.5 L21 19.5 A1.5 1.5 0 0 1 19.5 21 L15.5 21 A1.5 1.5 0 0 1 14 19.5 L14 15.5 A1.5 1.5 0 0 1 15.5 14 Z";
+        }
+        T {
+            x: 23px + 20px + 11px;
+            y: 19px;
+            height: 20px;
+            text: kind == 2 ? "MODE" : kind == 0 ? "BRIGHTNESS" : "GAIN";
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 0.18 * 12px;
+            color: #f3f4f6d9;
+        }
+        T {
+            x: 320px - 23px - self.width;
+            y: 19px;
+            height: 20px;
+            text: meta;
+            font-family: K.tnum;
+            font-size: 15px;
+            font-weight: 700;
+            color: #f3f4f680;
+        }
+        if kind != 2: Rectangle {
+            x: 23px;
+            y: 19px + 20px + 14px;
+            width: 274px;
+            height: 7px;
+            border-radius: 4px;
+            clip: true;
+            background: #ffffff1f;
+            Rectangle {
+                x: 0;
+                width: parent.width * pct;
+                border-radius: 4px;
+                background: #f3f4f6;
+            }
+        }
+        // mode: name left, dots right (space-between; with many looks the dots overflow to the right, as in CSS)
+        if kind == 2: Rectangle {
+            x: 23px;
+            y: 19px + 20px + 14px + 2px;
+            width: 274px;
+            height: 25px;
+            nm := T {
+                x: 0;
+                height: 25px;
+                text: name;
+                font-size: 25px;
+                font-weight: 700;
+                letter-spacing: -0.01 * 25px;
+                color: #fbfbfd;
+            }
+            HorizontalLayout {
+                property <length> w: count * 7px + (count - 1) * 6px;
+                x: max(nm.width + 16px, 274px - w);
+                y: 9px;
+                width: w;
+                height: 7px;
+                spacing: 6px;
+                for i in count: Rectangle {
+                    width: 7px;
+                    border-radius: 3.5px;
+                    background: i == index ? #f3f4f6 : #ffffff38;
+                }
+            }
+        }
     }
 }
 
@@ -450,7 +971,7 @@ export component AppWindow inherits Window {
     title: "Now Playing";
     default-font-family: "Montserrat";
 
-    in property <int> screen;     // 0 now, 1 recently
+    in property <int> screen;     // 0 now, 1 recently, 2 album
     in property <bool> have-np;   // first /nowplaying landed
     in property <bool> playing;
     in property <string> clock;
@@ -463,17 +984,41 @@ export component AppWindow inherits Window {
     in property <float> pct;
     in property <string> elapsed;
     in property <string> total;
+    in property <bool> busy;
     in property <[Tile]> tiles;
     in property <int> page;
     in property <int> pages;
+    in property <int> album-state;   // 0 loading, 1 tracklist, 2 unavailable
+    in property <string> album-title;
+    in property <string> album-artist;
+    in property <image> album-cover;
+    in property <[Row]> album-rows;
+    in property <bool> toast-on;
+    in property <int> toast-kind;
+    in property <string> toast-meta;
+    in property <float> toast-pct;
+    in property <string> toast-name;
+    in property <int> toast-count;
+    in property <int> toast-index;
+    in property <bool> banner-on;
+    // frosted copies of what's behind each glass element, per screen
+    in property <image> now-frost;      // pill
+    in property <image> strip-frost;
+    in property <image> badge-frost;
+    in property <image> toast-frost;
+    in property <image> banner-frost;
     callback go(int);
     callback swipe(length);
+    callback open(int);
+    callback recheck();
 
+    property <duration> toast-t0;
+    property <duration> banner-t0;
+    public function toast-restart() { toast-t0 = animation-tick(); }
+    public function banner-restart() { banner-t0 = animation-tick(); }
+
+    if !have-np: BootScreen { }
     if have-np && screen == 0 && playing: NowScreen {
-        x: 0;
-        y: 0;
-        width: 100%;
-        height: 100%;
         cover: cover;
         backdrop: backdrop;
         title: np-title;
@@ -482,20 +1027,12 @@ export component AppWindow inherits Window {
         pct: pct;
         elapsed: elapsed;
         total: total;
+        busy: busy;
+        frost: now-frost;
+        recheck => { recheck(); }
     }
-    // ponytail: the idle "Listening" screen is out of scope; NOW while idle shows a plain hint
-    if have-np && screen == 0 && !playing: T {
-        text: "Listening";
-        font-size: 30px;
-        font-weight: 700;
-        color: #eef1f5;
-        horizontal-alignment: center;
-    }
+    if have-np && screen == 0 && !playing: IdleScreen { }
     if have-np && screen == 1: RecentlyScreen {
-        x: 0;
-        y: 0;
-        width: 100%;
-        height: 100%;
         tiles: tiles;
         page: page;
         pages: pages;
@@ -503,21 +1040,78 @@ export component AppWindow inherits Window {
         thumb: thumb;
         title: np-title;
         artist: np-artist;
+        frost: strip-frost;
+        badge-frost: badge-frost;
         go-now => { go(0); }
+        open(i) => { open(i); }
         swipe(dx) => { swipe(dx); }
     }
-    if have-np: Tabs {
+    if have-np && screen == 2 && album-state != 0: AlbumScreen {
+        state: album-state;
+        title: album-title;
+        artist: album-artist;
+        cover: album-cover;
+        rows: album-rows;
+        back => { go(1); }
+    }
+    if have-np && screen == 2 && album-state == 0: T {
+        text: "Loading…";
+        font-size: 15px;
+        font-weight: 500;
+        color: #f3f4f666;
+        horizontal-alignment: center;
+    }
+    if have-np && (screen != 2 || album-state == 0): Tabs {
         x: 0;
         y: 0;
         screen: screen;
         clock: clock;
         go(s) => { go(s); }
+        swiped(dx) => { if (screen == 1) { swipe(dx); } }
     }
-    if !have-np: T {
-        text: "Warming up";
-        font-size: 30px;
-        font-weight: 700;
-        color: #eef1f5;
-        horizontal-alignment: center;
+
+    if toast-on: Toast {
+        kind: toast-kind;
+        meta: toast-meta;
+        pct: toast-pct;
+        name: toast-name;
+        count: toast-count;
+        index: toast-index;
+        frost: toast-frost;
+        // @keyframes toastIn .18s ease
+        opacity: Math.min(1, (animation-tick() - toast-t0) / 180ms);
+    }
+    // mic-offline banner: 42px incl. the 1px border-bottom; bannerIn .3s ease slides it down
+    if banner-on: Glass {
+        x: 0;
+        y: -42px * (1 - Math.min(1, (animation-tick() - banner-t0) / 300ms));
+        width: 800px;
+        height: 42px;
+        r: 0;
+        bw: 0;
+        fill: #3c2c10f0;
+        frost: banner-frost;
+        fx: 0;
+        fy: 0;
+        Rectangle { y: 41px; height: 1px; background: #e4aa4666; }
+        HorizontalLayout {
+            height: 41px;
+            spacing: 11px;
+            alignment: center;
+            Icon {
+                y: (41px - 16px) / 2;
+                width: 16px;
+                height: 16px;
+                stroke: #e9b765;
+                commands: "M12 2 A4 4 0 0 0 8 6 L8 11 M16 9.5 L16 6 M3 3 L21 21 M8 15 A4 4 0 0 0 15 17.7 M12 19 L12 22";
+            }
+            T {
+                text: "Microphone offline — can't hear the room";
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: 0.04 * 13px;
+                color: #f3e4c4;
+            }
+        }
     }
 }

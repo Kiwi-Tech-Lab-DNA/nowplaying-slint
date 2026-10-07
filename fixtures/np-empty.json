@@ -1,0 +1,12 @@
+{
+  "state": "idle",
+  "track_id": null,
+  "title": null,
+  "artist": null,
+  "album": null,
+  "cover_url": null,
+  "duration_s": null,
+  "position_s": null,
+  "lyrics_available": true,
+  "recent": []
+}
