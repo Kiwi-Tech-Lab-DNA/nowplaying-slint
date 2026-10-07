@@ -95,6 +95,28 @@ fn backdrop(src: &DynamicImage) -> RgbaImage {
     imageops::resize(&crop, 400, 240, FilterType::CatmullRom)
 }
 
+/// CSS box-shadow (blur `b`, i.e. sigma b/2) of a w x h rounded rect, as an image padded by `b` on every side.
+/// Pre-rendered because femtovg's GPU blur filter (Slint's drop-shadow) misrenders on VC4.
+fn shadow(w: f32, h: f32, r: f32, b: f32, [cr, cg, cb, ca]: [u8; 4]) -> Buf {
+    let s = if b > 20.0 { 0.25 } else { 1.0 }; // big blurs are smooth: work small, scale up
+    let (pw, ph) = (((w + 2.0 * b) * s).ceil() as u32, ((h + 2.0 * b) * s).ceil() as u32);
+    let mask = RgbaImage::from_fn(pw, ph, |x, y| {
+        // signed distance to the rounded rect, 1px antialiased
+        let (px, py) = ((x as f32 + 0.5) / s - b - w / 2.0, (y as f32 + 0.5) / s - b - h / 2.0);
+        let (qx, qy) = (px.abs() - w / 2.0 + r, py.abs() - h / 2.0 + r);
+        let d = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r) * s;
+        image::Rgba([cr, cg, cb, ((0.5 - d).clamp(0.0, 1.0) * ca as f32) as u8])
+    });
+    let mut img = imageops::blur(&mask, b / 2.0 * s);
+    for p in img.pixels_mut() {
+        p.0[..3].copy_from_slice(&[cr, cg, cb]); // blur only the alpha; keep the colour flat
+    }
+    if s != 1.0 {
+        img = imageops::resize(&img, (w + 2.0 * b).ceil() as u32, (h + 2.0 * b).ceil() as u32, FilterType::Triangle);
+    }
+    buf(&img)
+}
+
 enum Msg {
     Np(Np),
     Cover(Buf, Buf, Buf), // 340 cover, backdrop, 44 thumb
@@ -262,6 +284,10 @@ fn main() {
         .expect("config.json: {base, token}");
 
     let ui = AppWindow::new().unwrap();
+    // box-shadow: 0 30px 70px -24px rgba(0,0,0,.85) on the 340 cover (spread -24 -> 292 box)
+    ui.global::<Shadows>().set_cover(Image::from_rgba8(shadow(292.0, 292.0, 12.0, 70.0, [0, 0, 0, 217])));
+    ui.global::<Shadows>().set_knob(Image::from_rgba8(shadow(13.0, 13.0, 6.5, 6.0, [0, 0, 0, 128])));
+    ui.global::<Shadows>().set_glow(Image::from_rgba8(shadow(7.0, 7.0, 3.5, 8.0, [0x76, 0xcf, 0x8a, 255])));
     let page = Arc::new(AtomicUsize::new(0));
     let (wake_tx, wake_rx) = mpsc::channel();
 
