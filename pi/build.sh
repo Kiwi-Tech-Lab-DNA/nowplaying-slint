@@ -26,4 +26,6 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--target=aarch64-linux-gnu -C link-arg=--sysroot=$SR -C link-arg=-fuse-ld=lld -C target-cpu=cortex-a53"
 export CC_aarch64_unknown_linux_gnu=clang CFLAGS_aarch64_unknown_linux_gnu="$F"
 export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_SYSROOT_DIR=$SR PKG_CONFIG_LIBDIR=$SR/usr/lib/aarch64-linux-gnu/pkgconfig:$SR/usr/share/pkgconfig
-cargo build --release --no-default-features --features pi --target aarch64-unknown-linux-gnu "$@"
+# FEATURE=pi-sw pi/build.sh for the software-renderer build (no Mesa); its binary is copied to *-sw
+cargo build --release --no-default-features --features "${FEATURE:-pi}" --target aarch64-unknown-linux-gnu "$@"
+[ "${FEATURE:-pi}" = pi ] || cp target/aarch64-unknown-linux-gnu/release/nowplaying-slint target/aarch64-unknown-linux-gnu/release/nowplaying-slint-sw

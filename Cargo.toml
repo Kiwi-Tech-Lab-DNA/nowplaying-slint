@@ -8,7 +8,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 libc = "0.2.190"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "renderer-femtovg"] }
+slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2"] }
 ureq = "3.4.2"
 
 [build-dependencies]
@@ -16,8 +16,9 @@ slint-build = "1.18"
 
 [features]
 default = ["desktop"]
-desktop = ["slint/backend-winit"]
-pi = ["slint/backend-linuxkms-noseat"]
+desktop = ["slint/backend-winit", "slint/renderer-femtovg"]
+pi = ["slint/backend-linuxkms-noseat", "slint/renderer-femtovg"]   # GLES2 via Mesa vc4
+pi-sw = ["slint/backend-linuxkms-noseat", "slint/renderer-software"] # CPU, no Mesa needed
 
 [profile.release]
 strip = true

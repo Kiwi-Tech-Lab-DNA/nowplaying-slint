@@ -179,7 +179,9 @@ fn worker(cfg: Config, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>, send: i
                         .collect(),
                 ));
             }
-            let Some(u) = visible.iter().filter_map(|t| t.cover_url.as_ref()).find(|u| !tiles.contains_key(*u)) else { break };
+            // visible tiles first, then prefetch the next page so a swipe lands on loaded covers
+            let ahead = np.recent.iter().skip(p * PER_PAGE).take(2 * PER_PAGE);
+            let Some(u) = ahead.filter_map(|t| t.cover_url.as_ref()).find(|u| !tiles.contains_key(*u)) else { break };
             match fetch_image(&agent, u) {
                 Ok(img) => tiles.insert(u.clone(), buf(&img.resize_to_fill(154, 154, FilterType::Lanczos3).to_rgba8())),
                 Err(e) => {
@@ -215,8 +217,17 @@ fn clock() -> String {
     }
 }
 
+// SIGUSR1 -> snapshot to shots/<epoch ms>.png on the next tick (touch test / docs)
+static SHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+extern "C" fn on_usr1(_: libc::c_int) {
+    SHOT.store(true, Ordering::Relaxed);
+}
+
 // per-tick light update: progress + clock only (kiosk tick(), every 250 ms)
 fn tick(ui: &AppWindow) {
+    if SHOT.swap(false, Ordering::Relaxed) {
+        shot(ui, &format!("shots/{}.png", now_ms()));
+    }
     ui.set_clock(clock().into());
     LIVE.with(|l| {
         let (np, at) = &*l.borrow();
@@ -284,6 +295,8 @@ fn main() {
         .expect("config.json: {base, token}");
 
     let ui = AppWindow::new().unwrap();
+    eprintln!("window created: {} ms after main", t0.elapsed().as_millis());
+    unsafe { libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t) };
     // box-shadow: 0 30px 70px -24px rgba(0,0,0,.85) on the 340 cover (spread -24 -> 292 box)
     ui.global::<Shadows>().set_cover(Image::from_rgba8(shadow(292.0, 292.0, 12.0, 70.0, [0, 0, 0, 217])));
     ui.global::<Shadows>().set_knob(Image::from_rgba8(shadow(13.0, 13.0, 6.5, 6.0, [0, 0, 0, 128])));
