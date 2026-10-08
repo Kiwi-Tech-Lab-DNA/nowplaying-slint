@@ -74,7 +74,9 @@ Desktop evidence: the app against `mock-bridge.py` (nowplaying-pi) and the fixtu
       `/npcycle.json` (`[170,171]`), and was gone after the delete
 - [x] Found on the way: `PRESET_SAVE` ACKs in ~1.5 s on hardware; bridge.py's 1 s ACK wait made every save "fail"
       once and a save within 1 s of a preview 502 — ACK wait is 3 s now (nowplaying-pi `3405e06`)
-- [ ] Physical mode knob scrolls the focused column while grabbed — needs a hand on the knob
+- [x] Physical mode knob scrolls the focused column while grabbed. Doug built two presets on the real panel 2026-10-08
+      (171 "DNA Spiral / Rainbow Runner", 172 "Burn / DJ Light"): 20 `delta` events on the SSE stream, 27 previews, both
+      saves ACKed first time, Board 1's `/npcycle.json` = `[170,171,172]`
 
 ## Platform
 - [x] Config via `--config` / `NP_CONFIG`; accepts `pollMs`; `bridge` URL [Pi unit uses `--config`]
