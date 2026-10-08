@@ -67,10 +67,14 @@ Desktop evidence: the app against `mock-bridge.py` (nowplaying-pi) and the fixtu
       cloud's `/modes` is gone
 - [x] On the tab: no NOW/RECENTLY auto-switch (it only ever fires from NOW), mode toast suppressed; bright / gain
       toasts still show [snapshot: BRIGHTNESS 71 % over the Builder]
-- [ ] Pi: deploy, tab by touch (`pi/touchtest.py` Builder steps), np-bridge log shows grab / preview / save attempt
-      (502 "no ACK" expected until the TX line is fixed) — **pending: viz was unreachable (mDNS + both Pi IPs) on
-      2026-10-08 when this was built**
-- [ ] Physical knob scrolling — blocked on the Pi's dead UART TX (the grab never reaches Board 1)
+- [x] Pi (viz, spare 3B+ with a working UART TX, 2026-10-08): deployed, `pi/touchtest.py` Builder steps: tab by touch,
+      row taps → `preview seg 0 slot 17` / `seg 1 slot 138` in the np-bridge journal, SAVE → `preset 171 saved:
+      Equalizer LF / Popcorn audio` + "Saved: …" and the new row on screen, × → `preset 171 deleted`, NOW tab → `grab
+      off` [Pi snapshots, journal]. A bridge save also showed up in Board 1's own `/presets.json` (slot 171) and
+      `/npcycle.json` (`[170,171]`), and was gone after the delete
+- [x] Found on the way: `PRESET_SAVE` ACKs in ~1.5 s on hardware; bridge.py's 1 s ACK wait made every save "fail"
+      once and a save within 1 s of a preview 502 — ACK wait is 3 s now (nowplaying-pi `3405e06`)
+- [ ] Physical mode knob scrolls the focused column while grabbed — needs a hand on the knob
 
 ## Platform
 - [x] Config via `--config` / `NP_CONFIG`; accepts `pollMs`; `bridge` URL [Pi unit uses `--config`]
