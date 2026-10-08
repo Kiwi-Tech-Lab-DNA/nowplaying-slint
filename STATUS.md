@@ -77,6 +77,9 @@ Desktop evidence: the app against `mock-bridge.py` (nowplaying-pi) and the fixtu
 - [x] Physical mode knob scrolls the focused column while grabbed. Doug built two presets on the real panel 2026-10-08
       (171 "DNA Spiral / Rainbow Runner", 172 "Burn / DJ Light"): 20 `delta` events on the SSE stream, 27 previews, both
       saves ACKed first time, Board 1's `/npcycle.json` = `[170,171,172]`
+- [ ] Catalog (docs/builder.md step 6): on start + every 10 min `PUT /api/library` (library.json) then `GET /api/catalog`
+      → `/etc/nowplaying/catalog.json` (atomic); the pickers read the catalog's segment when non-empty, else the library;
+      offline keeps the last cache [desktop: catalog.json written against the local cloud, 59 / 50 rows; Pi: pending]
 
 ## Platform
 - [x] Config via `--config` / `NP_CONFIG`; accepts `pollMs`; `bridge` URL [Pi unit uses `--config`]

@@ -21,9 +21,13 @@ Chromium kiosk (`~/Code/nowplaying-pi/index.html`) at feature parity. It runs st
 
 ## Config
 JSON: `{"base": "http://<cloud>:8000/api", "token": "…", "pollMs": 4000, "bridge": "http://127.0.0.1:8081",
-"library": "/etc/nowplaying/library.json"}` (`pollMs`, `bridge` and `library` are optional; `library` is Board 1's
-mode list, the Builder's two pickers — `pi/provision.sh` ships `config.json` to the Pi as is, so keep a desktop
-override in a separate file via `NP_CONFIG`). The path comes from `--config PATH`, else `$NP_CONFIG`, else `./config.json`.
+"library": "/etc/nowplaying/library.json", "catalog": "/etc/nowplaying/catalog.json"}` (`pollMs`, `bridge`, `library`
+and `catalog` are optional; `library` is Board 1's mode list, `catalog` the cloud's curated subset of it — the Builder's
+pickers come from the catalog where it has a segment, else the library. `pi/provision.sh` ships `config.json` to the Pi
+as is, so keep a desktop override in a separate file via `NP_CONFIG`).
+
+Catalog sync: on start and every 10 min the app `PUT`s `library.json` to `{base}/library` and caches `GET {base}/catalog`
+as `catalog.json` (atomic write; the pickers refresh). Offline = the last cache, or the whole library if never synced. The path comes from `--config PATH`, else `$NP_CONFIG`, else `./config.json`.
 `config.json` is gitignored: **never commit the token.**
 
 ## Build and run on the desktop

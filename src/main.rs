@@ -25,6 +25,8 @@ struct Config {
     bridge: String, // bridge.py (np-bridge): SSE knob/heartbeat events, RE-CHECK relay, the Builder's presets
     #[serde(default = "library")]
     library: String, // Board 1's library.json (panel|strip -> slot -> {n, audio}): the Builder's pickers
+    #[serde(default = "catalog")]
+    catalog: String, // the cloud's enabled subset of the library (+ labels), cached by sync(); preferred over `library`
 }
 fn poll_ms() -> u64 {
     4000
@@ -34,6 +36,9 @@ fn bridge() -> String {
 }
 fn library() -> String {
     "/etc/nowplaying/library.json".into()
+}
+fn catalog() -> String {
+    "/etc/nowplaying/catalog.json".into()
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -106,6 +111,15 @@ impl Api {
             .and_then(|mut r| r.body_mut().read_to_string())
             .map_err(|e| e.to_string())?;
         serde_json::from_str(&s).map_err(|e| e.to_string())
+    }
+    fn put(&self, path: &str, body: &[u8]) -> Result<(), String> {
+        self.agent
+            .put(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     fn image(&self, url: &str) -> Result<DynamicImage, String> {
         // Cloudinary f_auto picks the format from Accept; keep it to formats we decode
@@ -274,6 +288,7 @@ enum Msg {
     Pill(Buf),
     Album(String, Option<Album>, Option<Buf>),
     Presets(Vec<(i64, PresetInfo)>, Option<Knob>), // the cycle, in order; the knob event to re-render
+    Looks([Vec<Look>; 2]),         // the pickers' rows (panel, strip), after a catalog sync
     Knob(Knob),
     Scroll(i64),                   // mode-knob detents while the Builder holds the grab
     Done(Result<String, String>), // a Builder save / delete: the status line to show
@@ -324,18 +339,43 @@ fn grab(on: bool) {
     });
 }
 
-/// library.json -> the two picker columns, audio-reactive first, then by name
-fn load_library(path: &str) -> [Vec<Look>; 2] {
-    let v: serde_json::Value = std::fs::read_to_string(path).map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
-        .unwrap_or_else(|e| { eprintln!("library {path}: {e}"); serde_json::Value::Null });
+/// The two picker columns, audio-reactive first, then by name: catalog.json's segment where the cloud has
+/// curated one (non-empty), else library.json's. A missing catalog is the never-synced case, not an error.
+fn load_library(library: &str, catalog: &str) -> [Vec<Look>; 2] {
+    let read = |path: &str, optional: bool| -> serde_json::Value {
+        match std::fs::read_to_string(path) {
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+            r => r.map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+                .unwrap_or_else(|e| { eprintln!("{path}: {e}"); serde_json::Value::Null }),
+        }
+    };
+    let (lib, cat) = (read(library, false), read(catalog, true));
     ["panel", "strip"].map(|k| {
+        let v = if cat[k].as_object().is_some_and(|o| !o.is_empty()) { &cat } else { &lib };
         let mut rows: Vec<Look> = v[k].as_object().into_iter().flatten()
             .filter_map(|(slot, e)| Some(Look { slot: slot.parse().ok()?, name: e["n"].as_str()?.into(), audio: e["audio"].as_bool().unwrap_or(false) }))
             .collect();
         rows.sort_by(|a, b| b.audio.cmp(&a.audio).then_with(|| a.name.as_str().cmp(b.name.as_str())));
         rows
     })
+}
+
+/// Catalog sync (docs/builder.md §Cloud): report library.json, cache the cloud's curated subset as catalog.json
+/// (atomically: the app may be reading it), refresh the pickers. Any failure keeps the last cache. Every 10 min.
+fn sync(api: Api, library: String, catalog: String) {
+    loop {
+        let tmp = format!("{catalog}.tmp");
+        let r = std::fs::read(&library).map_err(|e| format!("{library}: {e}"))
+            .and_then(|b| api.put("/library", &b).map_err(|e| format!("PUT library: {e}")))
+            .and_then(|_| api.get::<serde_json::Value>("/catalog").map_err(|e| format!("GET catalog: {e}")))
+            .and_then(|v| if v["panel"].is_object() && v["strip"].is_object() { Ok(v) } else { Err("catalog: not {panel, strip}".into()) })
+            .and_then(|v| std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, &catalog)).map_err(|e| format!("{catalog}: {e}")));
+        match r {
+            Ok(()) => post(Msg::Looks(load_library(&library, &catalog))),
+            Err(e) => eprintln!("catalog sync: {e}"),
+        }
+        std::thread::sleep(Duration::from_secs(600));
+    }
 }
 
 fn worker(api: Api, poll: u64, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>) {
@@ -814,6 +854,22 @@ fn apply(ui: &AppWindow, m: Msg) {
                 show_toast(ui, ev, true);
             }
         }
+        Msg::Looks(looks) => {
+            ui.set_panel_looks(ModelRc::new(VecModel::from(looks[0].clone())));
+            ui.set_strip_looks(ModelRc::new(VecModel::from(looks[1].clone())));
+            // keep each column on the slot it was on (its row index may have moved); no PREVIEW: the look didn't change
+            let sel = APP.with(|a| {
+                let mut a = a.borrow_mut();
+                for (seg, rows) in looks.into_iter().enumerate() {
+                    let slot = a.looks[seg].get(a.sel[seg]).map(|l| l.slot);
+                    a.sel[seg] = rows.iter().position(|l| Some(l.slot) == slot).unwrap_or(0);
+                    a.looks[seg] = rows;
+                }
+                a.sel
+            });
+            ui.set_panel_sel(sel[0] as i32);
+            ui.set_strip_sel(sel[1] as i32);
+        }
         // in the Builder the mode knob scrolls (grabbed); a level event there means the grab didn't reach Board 1: no toast
         Msg::Knob(k) => { if !(k.name == "mode" && ui.get_screen() == 3) { show_toast(ui, k, false) } }
         Msg::Scroll(d) => {
@@ -920,10 +976,11 @@ fn main() {
     let bridge_agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(10))).build().into();
     CTX.set(Ctx { api: api.clone(), bridge: cfg.bridge.clone(), bridge_agent, weak: ui.as_weak(), page: page.clone(), wake: wake_tx }).ok();
 
-    let looks = load_library(&cfg.library);
-    ui.set_panel_looks(ModelRc::new(VecModel::from(looks[0].clone())));
-    ui.set_strip_looks(ModelRc::new(VecModel::from(looks[1].clone())));
-    APP.with(|a| a.borrow_mut().looks = looks);
+    apply(&ui, Msg::Looks(load_library(&cfg.library, &cfg.catalog)));
+    std::thread::spawn({
+        let api = api.clone();
+        move || sync(api, cfg.library, cfg.catalog)
+    });
     grab(false); // a stale grab from a crashed session would leave the knob dead
     ui.on_focus_col({
         let ui = ui.as_weak();
