@@ -84,6 +84,10 @@ Desktop evidence: the app against `mock-bridge.py` (nowplaying-pi) and the fixtu
       row, presets 170–172 still listed. Cloud killed + app restarted: `catalog sync: PUT library: Connection refused`,
       catalog.json untouched — but the app sits on "Warming up" until the first `/nowplaying` answers, so the tabs
       (and the Builder) are unreachable from a cold start with the cloud off: a step-7 blocker, see docs/builder.md]
+- [x] Boot gate: 10 s without a `/nowplaying` answer → Listening with the tab bar (the poll keeps going; the first
+      answer still does the idle → RECENTLY switch). compare.sh's boot scene shoots at 7 s, so it is unchanged
+      [desktop, dead base URL: SIGUSR1 at 5 s = Warming up, at 13 s = Listening + tabs; Pi 2026-10-08, dead base URL:
+      `first data frame: 10812 ms`, `catalog sync: … Connection refused`, catalog.json kept]
 
 ## Platform
 - [x] Config via `--config` / `NP_CONFIG`; accepts `pollMs`; `bridge` URL [Pi unit uses `--config`]

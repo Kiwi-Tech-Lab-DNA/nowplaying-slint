@@ -783,7 +783,7 @@ fn show_toast(ui: &AppWindow, ev: Knob, fresh: bool) {
 fn apply(ui: &AppWindow, m: Msg) {
     match m {
         Msg::Np(np) => {
-            let (was, first) = (ui.get_playing(), !ui.get_have_np());
+            let (was, first) = (ui.get_playing(), APP.with(|a| a.borrow().np.state.is_empty())); // first poll ever (the boot gate may already be open)
             let playing = np.state == "playing";
             ui.set_have_np(true);
             ui.set_playing(playing);
@@ -1038,6 +1038,12 @@ fn main() {
     std::thread::spawn(move || worker(api, cfg.poll_ms, page, wake_rx));
     std::thread::spawn(move || bridge_events(cfg.bridge));
     load_modes(false, None);
+    // boot gate: no /nowplaying answer in 10 s (cloud off) -> Listening with the tab bar, so the Builder works
+    // offline; the poll keeps going and the first answer takes over as usual
+    Timer::single_shot(Duration::from_secs(10), {
+        let ui = ui.as_weak();
+        move || ui.unwrap().set_have_np(true)
+    });
 
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(250), {
