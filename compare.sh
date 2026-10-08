@@ -3,7 +3,8 @@
 # both fed by the same fixture cloud (fixtures/ served as a static /api), written to ref/side-<name>.png.
 # Usage: ./compare.sh [name...]   (default: all). Needs chromium, magick, ~/Code/nowplaying-pi, a release build.
 # Actions run 2.5 s after load (Chrome) / once the app is up (NP_DO): now, recently, page:N, album:ID,
-# busy (RE-CHECK busy state), toast:NAME:LEVEL, banner (mic offline).
+# busy (RE-CHECK busy state), toast:NAME:LEVEL, banner (mic offline); Builder (needs mock-bridge.py, not scened here):
+# builder, scroll:N, focus:SEG, pick:SEG:I, load:I, del:I, save.
 set -e
 cd "$(dirname "$0")"
 SCENES="boot     -           -

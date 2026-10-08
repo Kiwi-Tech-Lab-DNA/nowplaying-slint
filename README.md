@@ -4,10 +4,12 @@ The Now-Playing **display app** for the Board-2 Pi: a native Rust + [Slint](http
 Chromium kiosk (`~/Code/nowplaying-pi/index.html`) at feature parity. It runs straight on DRM/KMS + libinput
 (Slint `linuxkms` backend, femtovg GLES2 on Mesa vc4): no compositor, no browser, about 1 s to first frame.
 
-- **Screens:** Warming up, Listening (idle), Now Playing, Recently (paged mosaic), Album (tile tap).
-- **Cloud:** polls `GET /nowplaying`; `GET /album/{id}` and `GET /modes`, with a bearer token.
+- **Screens:** Warming up, Listening (idle), Now Playing, Recently (paged mosaic), Album (tile tap), Builder.
+- **Cloud:** polls `GET /nowplaying`; `GET /album/{id}`, with a bearer token.
 - **Bridge:** consumes `np-bridge` (`bridge.py` in nowplaying-pi, :8081): SSE knob toasts and the mic-offline
-  banner from heartbeats, and RE-CHECK → `POST /recheck`.
+  banner from heartbeats, RE-CHECK → `POST /recheck`, and the Builder (`docs/builder.md` in nowplaying-project):
+  `GET /presets` (also the mode toast's labels, no cloud), `POST /preset`, `DELETE /preset/N`, `POST /preview`,
+  `POST /grab`; the mode knob's `delta` events scroll the focused picker while the tab holds the grab.
 - Parity checklist and what's verified: [`STATUS.md`](STATUS.md). POC measurements and traps: [`RESULTS.md`](RESULTS.md).
 
 ## Layout
@@ -18,8 +20,10 @@ Chromium kiosk (`~/Code/nowplaying-pi/index.html`) at feature parity. It runs st
 - `fixtures/`: cloud responses used by `compare.sh`.
 
 ## Config
-JSON: `{"base": "http://<cloud>:8000/api", "token": "…", "pollMs": 4000, "bridge": "http://127.0.0.1:8081"}`
-(`pollMs` and `bridge` are optional). The path comes from `--config PATH`, else `$NP_CONFIG`, else `./config.json`.
+JSON: `{"base": "http://<cloud>:8000/api", "token": "…", "pollMs": 4000, "bridge": "http://127.0.0.1:8081",
+"library": "/etc/nowplaying/library.json"}` (`pollMs`, `bridge` and `library` are optional; `library` is Board 1's
+mode list, the Builder's two pickers — `pi/provision.sh` ships `config.json` to the Pi as is, so keep a desktop
+override in a separate file via `NP_CONFIG`). The path comes from `--config PATH`, else `$NP_CONFIG`, else `./config.json`.
 `config.json` is gitignored: **never commit the token.**
 
 ## Build and run on the desktop
@@ -27,6 +31,8 @@ JSON: `{"base": "http://<cloud>:8000/api", "token": "…", "pollMs": 4000, "brid
 cargo run --release              # winit window, reads ./config.json
 ./compare.sh [scene…]            # Chrome kiosk vs this app on the fixture cloud -> ref/side-<scene>.png
 ```
+Builder without hardware: `python3 ~/Code/nowplaying-pi/mock-bridge.py` (bridge.py on a mock Board 1, :8081; stdin
+lines fake knob detents) and a config with `"library": "~/Code/WLED-MM/board1-config/library.json"` spelled out.
 Dev knobs: `NP_FPS=1` logs fps. `NP_SHOT=dir` snapshots now/recently (`pi/measure.sh`). `NP_SHOT=dir NP_DO=actions`
 runs `compare.sh`'s actions and snapshots `dir/do.png`. `SIGUSR1` saves `shots/<ms>.png` in the working directory.
 

@@ -44,7 +44,14 @@ steps = [('start', None),
          ('tap back -> recently', lambda: touch([(100, 35)])),
          ('tap strip -> NOW', lambda: touch([(400, 450)])),
          ('tap RE-CHECK (when playing)', lambda: touch([(400, 435)])),
-         ('tap RECENTLY, then NOW tab', lambda: (touch([(330, 25)]), time.sleep(0.5), touch([(110, 25)])))]
+         ('tap RECENTLY, then NOW tab', lambda: (touch([(330, 25)]), time.sleep(0.5), touch([(110, 25)]))),
+         # Builder: grab on, row taps preview, SAVE (502 "no ACK" until the Pi's TX line works), leaving releases
+         ('tap BUILDER tab', lambda: touch([(525, 25)])),
+         ('tap panel row 3', lambda: touch([(140, 233)])),
+         ('tap STRIP header, drag strip up, tap a row', lambda: (touch([(430, 78)]), drag(430, 400, 150), time.sleep(0.5), touch([(430, 279)]))),
+         ('tap SAVE', lambda: (touch([(690, 452)]), time.sleep(3))),
+         ('tap preset row 1 -> both pickers', lambda: touch([(660, 141)])),
+         ('tap NOW tab -> release', lambda: touch([(110, 25)]))]
 for name, act in steps:
     if act: act()
     time.sleep(0.4 if 'RE-CHECK' in name else 1.2)

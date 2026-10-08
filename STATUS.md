@@ -46,6 +46,32 @@ by `fixtures/`). Pi frames come from `pi/touchtest.py` and SIGUSR1 snapshots of 
       [side-banner; fake bridge: heartbeats stop → banner; Pi: live heartbeats → no banner]
 - [x] RE-CHECK → `POST /recheck` [fake bridge logged the POST; Pi: busy state on tap]
 
+## Builder (BUILDER tab; `docs/builder.md` §UI in nowplaying-project)
+Desktop evidence: the app against `mock-bridge.py` (nowplaying-pi) and the fixture cloud, driven by `NP_DO`
+(`builder, scroll:N, focus:SEG, pick:SEG:I, load:I, del:I, save`), the mock's frame log and snapshots.
+- [x] Third tab BUILDER (`screen == 3`); Panel | Strip pickers from `library.json` (59 / 50 rows), audio-first then
+      by name, note glyph on audio rows, 46px rows, focused column in accent [snapshot]
+- [x] Row tap = focus + pick; header tap = focus; drag scrolls; the pick scrolls into view [snapshot: load:0 scrolled
+      both columns to Mountain / Pixels]
+- [x] Mode knob scrolls the focused column: SSE `delta` events → PREVIEW of the new row [mock: detents 1, 2, 3 →
+      PREVIEW seg 0 slot 17 then slot 10: the first detent after a grab is swallowed, as bridge.py documents]
+- [x] PREVIEW debounced 150 ms, one per changed segment [mock: `pick:0:4,pick:1:5` → exactly `0x07 [0,·]`, `0x07 [1,·]`]
+- [x] Enter → `POST /grab on`; leave by tab tap → `off` [mock: `0x06 [1]` … `0x06 [0]` around `builder,…,now`].
+      Startup sends `off` too, so a crashed session can't leave the knob dead
+- [x] Presets column = the cycle in order; row tap loads both pickers (and previews); × per row, hidden when one is
+      left [snapshots]
+- [x] SAVE → `POST /preset`; "Saved: <name>" and the new row [mock: slot 171 "GEQ / Gravfreq"]; "SAVING…" while
+      waiting for the ACK; 502 reason shown [mock reject: "Save failed: board rejected 0x08 arg 171"]; 409 on the last
+      delete shown in full [snapshot]; status clears after 4 s
+- [x] Toast labels come from the bridge's `GET /presets` (cycle order), refreshed after every save / delete; the
+      cloud's `/modes` is gone
+- [x] On the tab: no NOW/RECENTLY auto-switch (it only ever fires from NOW), mode toast suppressed; bright / gain
+      toasts still show [snapshot: BRIGHTNESS 71 % over the Builder]
+- [ ] Pi: deploy, tab by touch (`pi/touchtest.py` Builder steps), np-bridge log shows grab / preview / save attempt
+      (502 "no ACK" expected until the TX line is fixed) — **pending: viz was unreachable (mDNS + both Pi IPs) on
+      2026-10-08 when this was built**
+- [ ] Physical knob scrolling — blocked on the Pi's dead UART TX (the grab never reaches Board 1)
+
 ## Platform
 - [x] Config via `--config` / `NP_CONFIG`; accepts `pollMs`; `bridge` URL [Pi unit uses `--config`]
 - [x] No mouse pointer: linuxkms draws none for touch input (the panel is touch-only)

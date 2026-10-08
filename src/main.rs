@@ -1,5 +1,5 @@
 // Slint port of the nowplaying kiosk (~/Code/nowplaying-pi/index.html): every screen, the bridge's knob
-// toasts / mic banner / RE-CHECK. One worker thread polls the cloud and does the image work; album, mode-name,
+// toasts / mic banner / RE-CHECK, and the BUILDER tab (bridge.py's presets API). One worker thread polls the cloud and does the image work; album, mode-name,
 // bridge and RE-CHECK requests run on their own short threads. The UI thread only sets properties.
 use image::{imageops, imageops::FilterType, DynamicImage, RgbaImage};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -22,13 +22,18 @@ struct Config {
     #[serde(default = "poll_ms", alias = "pollMs")]
     poll_ms: u64,
     #[serde(default = "bridge")]
-    bridge: String, // bridge.py (np-bridge): SSE knob/heartbeat events + RE-CHECK relay
+    bridge: String, // bridge.py (np-bridge): SSE knob/heartbeat events, RE-CHECK relay, the Builder's presets
+    #[serde(default = "library")]
+    library: String, // Board 1's library.json (panel|strip -> slot -> {n, audio}): the Builder's pickers
 }
 fn poll_ms() -> u64 {
     4000
 }
 fn bridge() -> String {
     "http://127.0.0.1:8081".into()
+}
+fn library() -> String {
+    "/etc/nowplaying/library.json".into()
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -70,9 +75,17 @@ struct Knob {
     name: String,
     level: i64,
 }
+// bridge.py GET /presets: the built presets and the mode knob's cycle (the toast labels, in order)
 #[derive(Deserialize)]
-struct Modes {
-    modes: Option<Vec<String>>,
+struct Presets {
+    cycle: Vec<i64>,
+    presets: HashMap<String, PresetInfo>,
+}
+#[derive(Deserialize, Clone)]
+struct PresetInfo {
+    name: String,
+    panel: i64,
+    strip: i64,
 }
 
 const PER_PAGE: usize = 8;
@@ -260,8 +273,10 @@ enum Msg {
     Frost(usize, Buf, Buf),                       // screen kind (F_*): toast frost, banner frost
     Pill(Buf),
     Album(String, Option<Album>, Option<Buf>),
-    Modes(Vec<String>, Option<Knob>),
+    Presets(Vec<(i64, PresetInfo)>, Option<Knob>), // the cycle, in order; the knob event to re-render
     Knob(Knob),
+    Scroll(i64),                   // mode-knob detents while the Builder holds the grab
+    Done(Result<String, String>), // a Builder save / delete: the status line to show
     Beat,
 }
 
@@ -269,6 +284,7 @@ enum Msg {
 struct Ctx {
     api: Api,
     bridge: String,
+    bridge_agent: ureq::Agent, // 4xx/5xx are not errors: the body carries bridge.py's reason
     weak: slint::Weak<AppWindow>,
     page: Arc<AtomicUsize>,
     wake: mpsc::Sender<()>,
@@ -277,6 +293,49 @@ static CTX: OnceLock<Ctx> = OnceLock::new();
 
 fn post(m: Msg) {
     let _ = CTX.get().unwrap().weak.upgrade_in_event_loop(move |ui| apply(&ui, m));
+}
+
+/// One bridge.py request. Err is the bridge's `error` reason (502 "no ACK …", 409 last preset) or the transport error.
+fn bridge_call(method: &str, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let c = CTX.get().unwrap();
+    let url = format!("{}{path}", c.bridge);
+    let r = match (method, body) {
+        ("POST", Some(b)) => c.bridge_agent.post(&url).header("Content-Type", "application/json").send(b.to_string()),
+        ("POST", None) => c.bridge_agent.post(&url).send_empty(),
+        ("DELETE", _) => c.bridge_agent.delete(&url).call(),
+        _ => c.bridge_agent.get(&url).call(),
+    };
+    let mut r = r.map_err(|e| e.to_string())?;
+    let s = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap_or(serde_json::Value::Null);
+    if r.status().is_success() {
+        Ok(v)
+    } else {
+        Err(v["error"].as_str().map(String::from).unwrap_or_else(|| format!("bridge: HTTP {}", r.status())))
+    }
+}
+
+/// Board 1 streams the mode knob instead of applying it while the Builder is open
+fn grab(on: bool) {
+    std::thread::spawn(move || {
+        if let Err(e) = bridge_call("POST", "/grab", Some(serde_json::json!({ "on": on }))) {
+            eprintln!("grab: {e}");
+        }
+    });
+}
+
+/// library.json -> the two picker columns, audio-reactive first, then by name
+fn load_library(path: &str) -> [Vec<Look>; 2] {
+    let v: serde_json::Value = std::fs::read_to_string(path).map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        .unwrap_or_else(|e| { eprintln!("library {path}: {e}"); serde_json::Value::Null });
+    ["panel", "strip"].map(|k| {
+        let mut rows: Vec<Look> = v[k].as_object().into_iter().flatten()
+            .filter_map(|(slot, e)| Some(Look { slot: slot.parse().ok()?, name: e["n"].as_str()?.into(), audio: e["audio"].as_bool().unwrap_or(false) }))
+            .collect();
+        rows.sort_by(|a, b| b.audio.cmp(&a.audio).then_with(|| a.name.as_str().cmp(b.name.as_str())));
+        rows
+    })
 }
 
 fn worker(api: Api, poll: u64, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>) {
@@ -386,7 +445,10 @@ fn bridge_events(url: String) {
                 let Ok(line) = line else { break };
                 let Some(Ok(v)) = line.strip_prefix("data:").map(|d| serde_json::from_str::<serde_json::Value>(d.trim())) else { continue };
                 match v["type"].as_str() {
-                    Some("knob") => { if let Ok(k) = serde_json::from_value(v) { post(Msg::Knob(k)); } }
+                    Some("knob") => match v["delta"].as_i64() {
+                        Some(d) => post(Msg::Scroll(d)), // grabbed: detents, not a level
+                        None => { if let Ok(k) = serde_json::from_value(v) { post(Msg::Knob(k)); } }
+                    },
                     Some("heartbeat") => post(Msg::Beat),
                     _ => {}
                 }
@@ -408,6 +470,14 @@ struct App {
     toast: Timer,
     beat: Option<Instant>,
     frosts: [(Image, Image); 5], // per screen kind (F_*): toast, banner
+    // Builder: the library per segment (panel, strip), the highlighted row of each, the cycle,
+    // and the PREVIEW debounce (slot per segment, sent 150 ms after the last change)
+    looks: [Vec<Look>; 2],
+    sel: [usize; 2],
+    presets: Vec<(i64, PresetInfo)>,
+    pending: [Option<i64>; 2],
+    preview: Timer,
+    status: Timer,
 }
 const F_NOW: usize = 0;
 const F_IDLE: usize = 1;
@@ -427,6 +497,12 @@ thread_local! {
         toast: Timer::default(),
         beat: None,
         frosts: Default::default(),
+        looks: Default::default(),
+        sel: [0, 0],
+        presets: Vec::new(),
+        pending: [None, None],
+        preview: Timer::default(),
+        status: Timer::default(),
     });
 }
 
@@ -488,11 +564,87 @@ fn tick(ui: &AppWindow) {
 }
 
 fn go(ui: &AppWindow, s: i32) {
+    let was = ui.get_screen();
     ui.set_screen(s);
     if s != 2 {
         APP.with(|a| a.borrow_mut().album_id = None);
     }
+    if (was == 3) != (s == 3) {
+        grab(s == 3); // entering / leaving the Builder (leaving: the board reloads its current preset)
+    }
+    if s == 3 {
+        load_modes(true, None); // the presets column
+    }
     tick(ui);
+}
+
+// ---- Builder ----
+
+/// Highlight row `i` of segment `seg` (0 panel, 1 strip) and preview it, debounced
+fn pick(ui: &AppWindow, seg: usize, i: i64) {
+    let i = APP.with(|a| {
+        let mut a = a.borrow_mut();
+        let n = a.looks[seg].len();
+        if n == 0 {
+            return None;
+        }
+        let i = i.clamp(0, n as i64 - 1) as usize;
+        a.sel[seg] = i;
+        a.pending[seg] = Some(a.looks[seg][i].slot as i64);
+        Some(i)
+    });
+    let Some(i) = i else { return };
+    if seg == 0 { ui.set_panel_sel(i as i32) } else { ui.set_strip_sel(i as i32) }
+    APP.with(|a| {
+        a.borrow().preview.start(TimerMode::SingleShot, Duration::from_millis(150), || {
+            let pend = APP.with(|a| std::mem::take(&mut a.borrow_mut().pending));
+            std::thread::spawn(move || {
+                for (seg, slot) in pend.into_iter().enumerate() {
+                    if let Some(slot) = slot && let Err(e) = bridge_call("POST", "/preview", Some(serde_json::json!({ "seg": seg, "slot": slot }))) {
+                        eprintln!("preview: {e}");
+                    }
+                }
+            });
+        })
+    });
+}
+
+/// presets row -> both pickers (cheap "edit": preview, re-save as new)
+fn load_preset(ui: &AppWindow, i: i32) {
+    let Some((_, p)) = APP.with(|a| a.borrow().presets.get(i as usize).cloned()) else { return };
+    for (seg, slot) in [(0, p.panel), (1, p.strip)] {
+        if let Some(i) = APP.with(|a| a.borrow().looks[seg].iter().position(|l| l.slot as i64 == slot)) {
+            pick(ui, seg, i as i64);
+        }
+    }
+}
+
+fn status(ui: &AppWindow, s: String) {
+    ui.set_builder_status(s.into());
+    let w = ui.as_weak();
+    APP.with(|a| a.borrow().status.start(TimerMode::SingleShot, Duration::from_secs(4), move || w.unwrap().set_builder_status("".into())));
+}
+
+/// POST /preset with the two highlighted slots; DELETE /preset/N. One at a time: each waits for the board's ACK.
+fn save(ui: &AppWindow, del: Option<i32>) {
+    if ui.get_builder_busy() {
+        return;
+    }
+    let req = APP.with(|a| {
+        let a = a.borrow();
+        match del {
+            Some(i) => a.presets.get(i as usize).map(|(slot, _)| ("DELETE", format!("/preset/{slot}"), None, "Deleted".to_string())),
+            None => Some(("POST", "/preset".to_string(), Some(serde_json::json!({ "panel": a.looks[0].get(a.sel[0])?.slot, "strip": a.looks[1].get(a.sel[1])?.slot })), "Saved: ".to_string())),
+        }
+    });
+    let Some((method, path, body, ok)) = req else { return };
+    ui.set_builder_busy(true);
+    std::thread::spawn(move || {
+        let r = bridge_call(method, &path, body)
+            .map(|v| format!("{ok}{}", v["name"].as_str().unwrap_or("")))
+            .map_err(|e| format!("{} failed: {e}", if del.is_some() { "Delete" } else { "Save" }));
+        post(Msg::Done(r));
+    });
 }
 
 fn open_album(ui: &AppWindow, id: String) {
@@ -543,7 +695,8 @@ fn recheck(ui: &AppWindow) {
     });
 }
 
-/// Refresh the mode names from the cloud's /modes (throttled to 4 s unless forced); `ev` re-renders that toast if they changed
+/// Refresh the presets (toast labels + the Builder column) from the bridge (throttled to 4 s unless forced);
+/// `ev` re-renders that toast if the names changed
 fn load_modes(force: bool, ev: Option<Knob>) {
     let go = APP.with(|a| {
         let mut a = a.borrow_mut();
@@ -554,11 +707,10 @@ fn load_modes(force: bool, ev: Option<Knob>) {
         true
     });
     if go {
-        let api = CTX.get().unwrap().api.clone();
         std::thread::spawn(move || {
-            // null / empty / error: keep the last-known names
-            if let Ok(Modes { modes: Some(m) }) = api.get::<Modes>("/modes") && !m.is_empty() {
-                post(Msg::Modes(m, ev));
+            match bridge_call("GET", "/presets", None).and_then(|v| serde_json::from_value::<Presets>(v).map_err(|e| e.to_string())) {
+                Ok(p) => post(Msg::Presets(p.cycle.iter().filter_map(|s| p.presets.get(&s.to_string()).map(|i| (*s, i.clone()))).collect(), ev)),
+                Err(e) => eprintln!("presets: {e}"), // keep the last-known names
             }
         });
     }
@@ -646,18 +798,36 @@ fn apply(ui: &AppWindow, m: Msg) {
             APP.with(|a| a.borrow_mut().album = Some(al));
             album_rows(ui);
         }
-        Msg::Modes(m, ev) => {
+        Msg::Presets(list, ev) => {
             let changed = APP.with(|a| {
                 let mut a = a.borrow_mut();
-                let changed = a.modes != m;
-                a.modes = m;
+                let m: Vec<String> = list.iter().map(|(_, p)| p.name.clone()).collect();
+                let changed = !m.is_empty() && a.modes != m; // empty: keep the last-known names
+                if changed {
+                    a.modes = m;
+                }
+                a.presets = list;
+                ui.set_presets(ModelRc::new(VecModel::from(a.presets.iter().map(|(s, p)| Preset { slot: *s as i32, name: p.name.clone().into() }).collect::<Vec<_>>())));
                 changed
             });
             if let (true, Some(ev)) = (changed, ev) {
                 show_toast(ui, ev, true);
             }
         }
-        Msg::Knob(k) => show_toast(ui, k, false),
+        // in the Builder the mode knob scrolls (grabbed); a level event there means the grab didn't reach Board 1: no toast
+        Msg::Knob(k) => { if !(k.name == "mode" && ui.get_screen() == 3) { show_toast(ui, k, false) } }
+        Msg::Scroll(d) => {
+            if ui.get_screen() == 3 {
+                let seg = ui.get_seg().clamp(0, 1) as usize;
+                let i = APP.with(|a| a.borrow().sel[seg]) as i64 + d;
+                pick(ui, seg, i);
+            }
+        }
+        Msg::Done(r) => {
+            ui.set_builder_busy(false);
+            status(ui, r.unwrap_or_else(|e| e));
+            load_modes(true, None); // the column follows the bridge's file, not our guess
+        }
         Msg::Beat => APP.with(|a| a.borrow_mut().beat = Some(Instant::now())),
     }
 }
@@ -684,6 +854,13 @@ fn act(ui: &AppWindow, actions: &str) {
         match p[..] {
             ["now"] => go(ui, 0),
             ["recently"] => go(ui, 1),
+            ["builder"] => go(ui, 3),
+            ["scroll", d] => apply(ui, Msg::Scroll(d.parse().unwrap_or(0))),
+            ["focus", s] => ui.set_seg(s.parse().unwrap_or(0)),
+            ["pick", s, i] => ui.invoke_pick(s.parse().unwrap_or(0), i.parse().unwrap_or(0)),
+            ["load", i] => load_preset(ui, i.parse().unwrap_or(0)),
+            ["del", i] => save(ui, Some(i.parse().unwrap_or(0))),
+            ["save"] => save(ui, None),
             ["page", n] => set_page(ui, n.parse().unwrap_or(0)),
             ["album", id] => open_album(ui, id.into()),
             ["busy"] => ui.set_busy(true),
@@ -740,7 +917,38 @@ fn main() {
     let api = Api { agent, base: cfg.base, token: cfg.token };
     let page = Arc::new(AtomicUsize::new(0));
     let (wake_tx, wake_rx) = mpsc::channel();
-    CTX.set(Ctx { api: api.clone(), bridge: cfg.bridge.clone(), weak: ui.as_weak(), page: page.clone(), wake: wake_tx }).ok();
+    let bridge_agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(10))).build().into();
+    CTX.set(Ctx { api: api.clone(), bridge: cfg.bridge.clone(), bridge_agent, weak: ui.as_weak(), page: page.clone(), wake: wake_tx }).ok();
+
+    let looks = load_library(&cfg.library);
+    ui.set_panel_looks(ModelRc::new(VecModel::from(looks[0].clone())));
+    ui.set_strip_looks(ModelRc::new(VecModel::from(looks[1].clone())));
+    APP.with(|a| a.borrow_mut().looks = looks);
+    grab(false); // a stale grab from a crashed session would leave the knob dead
+    ui.on_focus_col({
+        let ui = ui.as_weak();
+        move |c| ui.unwrap().set_seg(c)
+    });
+    ui.on_pick({
+        let ui = ui.as_weak();
+        move |seg, i| {
+            let ui = ui.unwrap();
+            ui.set_seg(seg);
+            pick(&ui, seg as usize, i as i64);
+        }
+    });
+    ui.on_load_preset({
+        let ui = ui.as_weak();
+        move |i| load_preset(&ui.unwrap(), i)
+    });
+    ui.on_del_preset({
+        let ui = ui.as_weak();
+        move |i| save(&ui.unwrap(), Some(i))
+    });
+    ui.on_save({
+        let ui = ui.as_weak();
+        move || save(&ui.unwrap(), None)
+    });
 
     ui.on_go({
         let ui = ui.as_weak();

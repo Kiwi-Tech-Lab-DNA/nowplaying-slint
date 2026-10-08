@@ -33,6 +33,8 @@ export global Img {
 
 export struct Tile { img: image, cur: bool }
 export struct Row { num: string, title: string, heard: bool, cur: bool }
+export struct Look { slot: int, name: string, audio: bool }   // one library mode (Builder picker row)
+export struct Preset { slot: int, name: string }               // one built preset (the knob's cycle)
 
 // CSS: line-height:1 text box; the glyphs sit centred in a box exactly font-size tall
 component T inherits Text {
@@ -168,6 +170,7 @@ component Tabs {
         alignment: start;
         Tab { label: "NOW PLAYING"; on: screen == 0; tap => { go(0); } swiped(dx) => { swiped(dx); } }
         Tab { label: "RECENTLY PLAYED"; on: screen == 1; tap => { go(1); } swiped(dx) => { swiped(dx); } }
+        Tab { label: "BUILDER"; on: screen == 3; tap => { go(3); } swiped(dx) => { swiped(dx); } }
     }
     clk := T {
         text: clock;
@@ -851,6 +854,174 @@ component AlbumScreen {
     }
 }
 
+// one Builder picker column: header (tap = focus) over 46px rows (tap = pick). `sel` is the live
+// preview for this segment; the mode knob moves it from Rust, so a change scrolls it into view.
+component Looks {
+    in property <string> title;
+    in property <[Look]> rows;
+    in property <int> sel;
+    in property <bool> focused;
+    callback take();
+    callback pick(int);
+    function reveal() {
+        if (sel * 46px < -fl.content-y) {
+            fl.content-y = -sel * 46px;
+        } else if ((sel + 1) * 46px + 36px > fl.height - fl.content-y) {
+            fl.content-y = fl.height - (sel + 1) * 46px - 36px;
+        }
+    }
+    init => { reveal(); }
+    changed sel => { reveal(); }
+    T {
+        x: 22px;
+        y: 14px;
+        height: 12px;
+        text: title;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.16 * 12px;
+        color: focused ? K.ac : #f3f4f699;
+    }
+    Rectangle { x: 22px; y: 34px; width: parent.width - 44px; height: 2px; border-radius: 1px; background: focused ? K.ac : #ffffff0f; }
+    Tap { y: 0; height: 40px; tapped => { take(); } }
+    fl := Flickable {
+        y: 40px;
+        height: parent.height - 40px;
+        content-height: 36px + rows.length * 46px;
+        for r[i] in rows: Rectangle {
+            x: 12px;
+            y: 18px + i * 46px;
+            width: parent.width - 24px;
+            height: 46px;
+            border-radius: 9px;
+            background: i == sel ? (focused ? #ffffff1a : #ffffff0f) : transparent;
+            // audio-reactive: a note glyph (drawn, not a font char: Montserrat has no ♪)
+            if r.audio: Icon {
+                x: 14px;
+                y: 16px;
+                width: 14px;
+                height: 14px;
+                stroke: K.ac;
+                commands: "M9 18 L9 5 L21 3 L21 16 M3 18 A3 3 0 1 0 9 18 A3 3 0 1 0 3 18 M15 16 A3 3 0 1 0 21 16 A3 3 0 1 0 15 16";
+            }
+            T {
+                x: 14px + 22px;
+                width: parent.width - 14px - 22px - 12px;
+                text: r.name;
+                font-size: 16px;
+                font-weight: i == sel ? 600 : 500;
+                color: i == sel ? #fbfbfd : #f3f4f6d1;
+                overflow: elide;
+            }
+            TouchArea { clicked => { pick(i); } }
+        }
+    }
+}
+
+// BUILDER tab: Panel | Strip pickers (the knob scrolls the focused one), the presets column with × per
+// row and SAVE. Same 46px rows and 12px headers as the Album screen.
+component BuilderScreen {
+    width: 800px;
+    height: 480px;
+    in property <[Look]> panel;
+    in property <[Look]> strip;
+    in property <[Preset]> presets;
+    in property <int> panel-sel;
+    in property <int> strip-sel;
+    in property <int> seg;          // focused: 0 panel, 1 strip
+    in property <string> status;    // save / delete result, cleared by Rust
+    in property <bool> busy;        // a save / delete is waiting for the board's ACK
+    callback focus-col(int);
+    callback pick(int, int);        // seg, row
+    callback load(int);             // presets row -> both pickers
+    callback del(int);
+    callback save();
+
+    Looks { x: 0; y: 60px; width: 290px; height: 420px; title: "PANEL"; rows: panel; sel: panel-sel; focused: seg == 0;
+            take => { focus-col(0); } pick(i) => { pick(0, i); } }
+    Rectangle { x: 290px; y: 60px; width: 1px; height: 420px; background: #ffffff0f; }
+    Looks { x: 291px; y: 60px; width: 290px; height: 420px; title: "STRIP"; rows: strip; sel: strip-sel; focused: seg == 1;
+            take => { focus-col(1); } pick(i) => { pick(1, i); } }
+    Rectangle {
+        x: 581px;
+        y: 60px;
+        width: 219px;
+        height: 420px;
+        background: #ffffff04;
+        Rectangle { x: 0; width: 1px; background: #ffffff0f; }
+        T {
+            x: 22px;
+            y: 14px;
+            height: 12px;
+            text: "PRESETS";
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 0.16 * 12px;
+            color: #f3f4f699;
+        }
+        Flickable {
+            y: 40px;
+            height: 276px;
+            content-height: 36px + presets.length * 46px;
+            for p[i] in presets: Rectangle {
+                x: 12px;
+                y: 18px + i * 46px;
+                width: parent.width - 24px;
+                height: 46px;
+                border-radius: 9px;
+                T {
+                    x: 14px;
+                    width: parent.width - 14px - 44px;
+                    text: p.name;
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: #f3f4f6d1;
+                    overflow: elide;
+                }
+                TouchArea { clicked => { load(i); } }
+                // × : hidden when it's the last preset (the bridge refuses with 409: the knob needs one)
+                if presets.length > 1: Rectangle {
+                    x: parent.width - 44px;
+                    width: 44px;
+                    Icon { x: 16px; y: 17px; width: 12px; height: 12px; sw: 2.4; stroke: #f3f4f680; commands: "M18 6 L6 18 M6 6 L18 18"; }
+                    TouchArea { clicked => { del(i); } }
+                }
+            }
+        }
+        T {
+            x: 22px;
+            y: 320px;
+            width: parent.width - 44px;
+            height: 48px;   // 3 lines: the bridge's reasons are sentences
+            text: status;
+            font-size: 12px;
+            font-weight: 500;
+            line-height-factor: 1.3 * K.lh;
+            color: #f3f4f6b3;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: top;
+        }
+        Rectangle {
+            x: 22px;
+            y: 372px;
+            width: parent.width - 44px;
+            height: 40px;
+            border-radius: 20px;
+            background: busy ? #00c8e666 : K.ac;
+            T {
+                text: busy ? "SAVING…" : "SAVE";
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: 0.16 * 13px;
+                color: #0a0b0e;
+                horizontal-alignment: center;
+            }
+            TouchArea { enabled: !busy; clicked => { save(); } }
+        }
+    }
+}
+
 // knob toast: centred, bottom 30, 320 wide, padding 18/22; .18s fade-in restarted on every event
 component Toast {
     width: 800px;
@@ -971,7 +1142,7 @@ export component AppWindow inherits Window {
     title: "Now Playing";
     default-font-family: "Montserrat";
 
-    in property <int> screen;     // 0 now, 1 recently, 2 album
+    in property <int> screen;     // 0 now, 1 recently, 2 album, 3 builder
     in property <bool> have-np;   // first /nowplaying landed
     in property <bool> playing;
     in property <string> clock;
@@ -1001,6 +1172,15 @@ export component AppWindow inherits Window {
     in property <int> toast-count;
     in property <int> toast-index;
     in property <bool> banner-on;
+    // Builder
+    in property <[Look]> panel-looks;
+    in property <[Look]> strip-looks;
+    in property <[Preset]> presets;
+    in property <int> panel-sel;
+    in property <int> strip-sel;
+    in property <int> seg;
+    in property <string> builder-status;
+    in property <bool> builder-busy;
     // frosted copies of what's behind each glass element, per screen
     in property <image> now-frost;      // pill
     in property <image> strip-frost;
@@ -1011,6 +1191,11 @@ export component AppWindow inherits Window {
     callback swipe(length);
     callback open(int);
     callback recheck();
+    callback focus-col(int);
+    callback pick(int, int);
+    callback load-preset(int);
+    callback del-preset(int);
+    callback save();
 
     property <duration> toast-t0;
     property <duration> banner-t0;
@@ -1060,6 +1245,21 @@ export component AppWindow inherits Window {
         font-weight: 500;
         color: #f3f4f666;
         horizontal-alignment: center;
+    }
+    if have-np && screen == 3: BuilderScreen {
+        panel: panel-looks;
+        strip: strip-looks;
+        presets: presets;
+        panel-sel: panel-sel;
+        strip-sel: strip-sel;
+        seg: seg;
+        status: builder-status;
+        busy: builder-busy;
+        focus-col(c) => { focus-col(c); }
+        pick(s, i) => { pick(s, i); }
+        load(i) => { load-preset(i); }
+        del(i) => { del-preset(i); }
+        save => { save(); }
     }
     if have-np && (screen != 2 || album-state == 0): Tabs {
         x: 0;
