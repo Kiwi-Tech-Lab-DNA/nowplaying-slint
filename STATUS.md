@@ -77,9 +77,13 @@ Desktop evidence: the app against `mock-bridge.py` (nowplaying-pi) and the fixtu
 - [x] Physical mode knob scrolls the focused column while grabbed. Doug built two presets on the real panel 2026-10-08
       (171 "DNA Spiral / Rainbow Runner", 172 "Burn / DJ Light"): 20 `delta` events on the SSE stream, 27 previews, both
       saves ACKed first time, Board 1's `/npcycle.json` = `[170,171,172]`
-- [ ] Catalog (docs/builder.md step 6): on start + every 10 min `PUT /api/library` (library.json) then `GET /api/catalog`
+- [x] Catalog (docs/builder.md step 6): on start + every 10 min `PUT /api/library` (library.json) then `GET /api/catalog`
       → `/etc/nowplaying/catalog.json` (atomic); the pickers read the catalog's segment when non-empty, else the library;
-      offline keeps the last cache [desktop: catalog.json written against the local cloud, 59 / 50 rows; Pi: pending]
+      offline keeps the last cache [Pi 2026-10-08: catalog.json appeared on first boot after provisioning; dashboard
+      unticked Puddle + Juggles and relabelled Nova → "Supernova": Builder by touch shows Supernova, neither unticked
+      row, presets 170–172 still listed. Cloud killed + app restarted: `catalog sync: PUT library: Connection refused`,
+      catalog.json untouched — but the app sits on "Warming up" until the first `/nowplaying` answers, so the tabs
+      (and the Builder) are unreachable from a cold start with the cloud off: a step-7 blocker, see docs/builder.md]
 
 ## Platform
 - [x] Config via `--config` / `NP_CONFIG`; accepts `pollMs`; `bridge` URL [Pi unit uses `--config`]
