@@ -12,6 +12,7 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 slint::include_modules!();
+mod proto_effects; // PROTOTYPE (NP_EFFECT)
 
 type Buf = SharedPixelBuffer<Rgba8Pixel>;
 
@@ -27,6 +28,8 @@ struct Config {
     library: String, // Board 1's library.json (panel|strip -> slot -> {n, audio}): the Builder's pickers
     #[serde(default = "catalog")]
     catalog: String, // the cloud's enabled subset of the library (+ labels), cached by sync(); preferred over `library`
+    #[serde(default = "settings")]
+    settings: String, // the app's own settings (the effect look); docs/offline-mode.md in nowplaying-project
 }
 fn poll_ms() -> u64 {
     4000
@@ -39,6 +42,9 @@ fn library() -> String {
 }
 fn catalog() -> String {
     "/etc/nowplaying/catalog.json".into()
+}
+fn settings() -> String {
+    "/etc/nowplaying/settings.json".into()
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -1044,6 +1050,11 @@ fn main() {
         let ui = ui.as_weak();
         move || ui.unwrap().set_have_np(true)
     });
+
+    let _fx = proto_effects::start(&ui, cfg.settings.clone()); // PROTOTYPE: NP_EFFECT=A|B|C
+    if _fx.is_some() {
+        ui.set_have_np(true);
+    }
 
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(250), {

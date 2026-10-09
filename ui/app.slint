@@ -6,6 +6,8 @@ import "../fonts/Montserrat-Bold.ttf";
 import "../fonts/MontserratTnum-Medium.ttf";   // fonts/tnum.py: font-variant-numeric:tabular-nums
 import "../fonts/MontserratTnum-Bold.ttf";
 import "../fonts/DejaVuSansMono.ttf";          // the Pi's ui-monospace
+import { Fx, Ridge, EffectProto } from "proto_effects.slint"; // PROTOTYPE (NP_EFFECT)
+export { Fx, Ridge }
 
 global K {
     out property <color> ac: #00c8e6;           // oklch(0.76 0.145 212)
@@ -1216,7 +1218,12 @@ export component AppWindow inherits Window {
         frost: now-frost;
         recheck => { recheck(); }
     }
-    if have-np && screen == 0 && !playing: IdleScreen { }
+    if have-np && screen == 0 && !playing && !Fx.on: IdleScreen { }
+    if have-np && screen == 0 && !playing && Fx.on: Rectangle { // PROTOTYPE
+        EffectProto { }
+        // swipe between looks (wraps), same ±40 px threshold as the mosaic
+        Tap { swiped(dx) => { if dx < -40px { Fx.step(1); } else if dx > 40px { Fx.step(-1); } } }
+    }
     if have-np && screen == 1: RecentlyScreen {
         tiles: tiles;
         page: page;
