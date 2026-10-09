@@ -604,9 +604,10 @@ fn tick(ui: &AppWindow) {
     ui.set_clock(clock().into());
     APP.with(|a| {
         let a = a.borrow();
-        // offline: 30 s since the last good poll, or none at all once the boot gate is open. Going offline
-        // shows the effect (NOW / RECENTLY -> screen 0); the Builder and an open album stay put
-        let off = ui.get_have_np() && (a.np.state.is_empty() || a.at.elapsed() > Duration::from_secs(30));
+        // offline: 30 s since the last good poll (`at` starts at launch, so a boot gets the same 30 s for WiFi to
+        // join: it lands ~10 s after the boot gate). Going offline shows the effect (NOW / RECENTLY -> screen 0);
+        // the Builder and an open album stay put
+        let off = ui.get_have_np() && a.at.elapsed() > Duration::from_secs(30);
         if off && !ui.get_offline() {
             eprintln!("offline");
             std::thread::spawn(|| post(Msg::Net(wifi::status(), !wifi::has_profile()))); // "Offline" or "Set up WiFi"

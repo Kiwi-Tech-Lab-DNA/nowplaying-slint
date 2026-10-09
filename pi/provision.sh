@@ -55,6 +55,8 @@ systemctl daemon-reload
 systemctl disable --now np-kiosk.service np-http.service 2>/dev/null || true
 systemctl enable np-slint.service np-bridge.service np-splash.service
 systemctl restart np-slint.service
+# read-only root (pi/harden.sh): what we just installed lives in the RAM overlay until it's copied down
+command -v np-persist >/dev/null && np-persist /usr/local/bin/nowplaying-slint /etc/systemd/system
 sleep 2
 systemctl is-active np-slint.service np-bridge.service
 EOF

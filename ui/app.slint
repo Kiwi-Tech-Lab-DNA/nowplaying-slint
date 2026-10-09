@@ -1345,7 +1345,7 @@ export component AppWindow inherits Window {
 
     in property <int> screen;     // 0 now, 1 recently, 2 album, 3 builder, 4 settings
     in property <bool> have-np;   // first /nowplaying landed (or the 10 s boot gate opened)
-    in property <bool> offline;   // no good /nowplaying for 30 s (or none since the boot gate)
+    in property <bool> offline;   // no good /nowplaying for 30 s (since launch, at boot)
     in property <bool> no-wifi;   // NetworkManager has no wifi profile
     in-out property <bool> idle-effect; // settings.json: online-idle shows the effect, not Listening
     out property <bool> fx-shown: have-np && screen == 0 && (offline || (!playing && idle-effect));
