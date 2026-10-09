@@ -70,7 +70,10 @@ pub fn connect(ssid: &str, psk: &str) -> Result<(), String> {
     if !psk.is_empty() {
         a.extend(["password", psk]);
     }
-    nmcli(&a).map(|_| ())
+    // a rejected password: nmcli wants to prompt for a new one and can't (no --ask), so it says that instead
+    nmcli(&a).map(|_| ()).map_err(|e| {
+        if e.contains("802-11-wireless-security.psk") || e.contains("Secrets were required") { "wrong password".into() } else { e }
+    })
 }
 
 /// connected devices as [TYPE, STATE, CONNECTION]
