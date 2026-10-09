@@ -609,6 +609,7 @@ fn tick(ui: &AppWindow) {
         let off = ui.get_have_np() && (a.np.state.is_empty() || a.at.elapsed() > Duration::from_secs(30));
         if off && !ui.get_offline() {
             eprintln!("offline");
+            std::thread::spawn(|| post(Msg::Net(wifi::status(), !wifi::has_profile()))); // "Offline" or "Set up WiFi"
             if ui.get_screen() <= 1 {
                 ui.set_screen(0);
             }
