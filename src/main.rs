@@ -580,28 +580,17 @@ fn fmt(s: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn clock() -> String {
-    unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        let h = tm.tm_hour % 12;
-        format!("{}:{:02}", if h == 0 { 12 } else { h }, tm.tm_min)
-    }
-}
-
 // SIGUSR1 -> snapshot to shots/<epoch ms>.png on the next tick (touch test / docs)
 static SHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 extern "C" fn on_usr1(_: libc::c_int) {
     SHOT.store(true, Ordering::Relaxed);
 }
 
-// per-tick light update (kiosk tick(), every 250 ms): clock, mic banner, progress
+// per-tick light update (kiosk tick(), every 250 ms): mic banner, progress
 fn tick(ui: &AppWindow) {
     if SHOT.swap(false, Ordering::Relaxed) {
         shot(ui, &format!("shots/{}.png", now_ms()));
     }
-    ui.set_clock(clock().into());
     APP.with(|a| {
         let a = a.borrow();
         // offline: 30 s since the last good poll (`at` starts at launch, so a boot gets the same 30 s for WiFi to
@@ -1230,6 +1219,19 @@ fn main() {
             if let Some(id) = id {
                 open_album(&ui, id);
             }
+        }
+    });
+    ui.on_power({
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.unwrap();
+            let on = ui.get_standby(); // tapped in standby -> back on
+            ui.set_standby(!on);
+            std::thread::spawn(move || {
+                if let Err(e) = bridge_call("POST", "/power", Some(serde_json::json!({ "on": on }))) {
+                    eprintln!("power: {e}");
+                }
+            });
         }
     });
     ui.on_recheck({

@@ -161,10 +161,10 @@ component Tab {
 
 component Tabs {
     in property <int> screen;
-    in property <string> clock;
-    in property <string> net;       // "", "Offline" or "Set up WiFi": left of the clock, tappable -> Settings
+    in property <string> net;       // "", "Offline" or "Set up WiFi": left of the power button, tappable -> Settings
     callback go(int);
     callback settings();
+    callback power();
     callback swiped(length);
     width: 800px;
     height: 60px;
@@ -177,19 +177,18 @@ component Tabs {
         Tab { label: "RECENTLY PLAYED"; on: screen == 1; tap => { go(1); } swiped(dx) => { swiped(dx); } }
         Tab { label: "BUILDER"; on: screen == 3; tap => { go(3); } swiped(dx) => { swiped(dx); } }
     }
-    clk := T {
-        text: clock;
-        font-family: K.tnum;
-        font-size: 13px;
-        height: 13px;
-        font-weight: 500;
-        letter-spacing: 0.04 * 13px;
-        color: #f3f4f680;
-        x: 768px - self.width;
-        y: 30px - 6.5px;
+    pwr := Icon {   // power -> standby (where the clock was)
+        x: 768px - 26px;
+        y: 30px - 13px;
+        width: 26px;
+        height: 26px;
+        sw: 1.8;
+        stroke: #f3f4f680;
+        commands: "M12 2 L12 12 M18.36 6.64 A9 9 0 1 1 5.64 6.64";
     }
+    Tap { x: pwr.x - 15px; y: pwr.y - 15px; width: 56px; height: 56px; tapped => { power(); } }
     if net != "": Rectangle {
-        x: clk.x - 10px - 7px - 14px - lbl.width - 12px;
+        x: pwr.x - 14px - lbl.width - 12px;
         width: lbl.width + 24px;
         lbl := T {
             x: 12px;
@@ -202,21 +201,6 @@ component Tabs {
             color: #f3f4f661;
         }
         Tap { tapped => { settings(); } }
-    }
-    Image {
-        x: clk.x - 10px - 7px - 8px;
-        y: 30px - 3.5px - 8px;
-        width: 23px;
-        height: 23px;
-        source: Img.glow;   // box-shadow: 0 0 8px
-    }
-    Rectangle {
-        width: 7px;
-        height: 7px;
-        x: clk.x - 10px - 7px;
-        y: 30px - 3.5px;
-        border-radius: 3.5px;
-        background: #76cf8a;   // oklch(0.78 0.13 150)
     }
 }
 
@@ -1157,6 +1141,25 @@ component Toast {
 
 
 // gear, bottom-right of screen 0 (NOW / Listening / the effect) -> Settings
+// standby: Board 1 is dark (WLED off); the screen goes near-black with just the power button to wake
+component Standby {
+    callback power();
+    width: 800px;
+    height: 480px;
+    Rectangle { background: #000; }
+    TouchArea { }   // swallow taps: nothing underneath reacts
+    Icon {
+        x: (800px - 48px) / 2;
+        y: (480px - 48px) / 2;
+        width: 48px;
+        height: 48px;
+        sw: 1.5;
+        stroke: #f3f4f640;
+        commands: "M12 2 L12 12 M18.36 6.64 A9 9 0 1 1 5.64 6.64";
+    }
+    Tap { x: (800px - 160px) / 2; y: (480px - 160px) / 2; width: 160px; height: 160px; tapped => { power(); } }
+}
+
 component Gear {
     callback tap();
     x: 800px - 60px;
@@ -1350,7 +1353,8 @@ export component AppWindow inherits Window {
     in-out property <bool> idle-effect; // settings.json: online-idle shows the effect, not Listening
     out property <bool> fx-shown: have-np && screen == 0 && (offline || (!playing && idle-effect));
     in property <bool> playing;
-    in property <string> clock;
+    in property <bool> standby;    // power button: Board 1 off + this screen black (not persisted)
+    callback power();
     in property <image> cover;
     in property <image> backdrop;
     in property <image> thumb;
@@ -1505,10 +1509,10 @@ export component AppWindow inherits Window {
         x: 0;
         y: 0;
         screen: screen;
-        clock: clock;
         net: !offline ? "" : no-wifi ? "Set up WiFi" : "Offline";
         go(s) => { go(s); }
         settings => { settings(); }
+        power => { power(); }
         swiped(dx) => { if (screen == 1) { swipe(dx); } }
     }
 
@@ -1564,4 +1568,5 @@ export component AppWindow inherits Window {
             }
         }
     }
+    if standby: Standby { power => { power(); } }
 }
