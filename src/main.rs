@@ -303,6 +303,7 @@ enum Msg {
     Nets(Result<Vec<wifi::Net>, String>),
     Net(String, bool),             // this screen's link, no wifi profile
     Joined(String),                // a Settings join finished: the status line
+    Forgot,                        // the network was forgotten: offline until a poll gets through
 }
 
 // what the UI-side helpers need to start requests and post results back
@@ -537,6 +538,7 @@ struct App {
     toast: Timer,
     beat: Option<Instant>,
     b1_wifi: Option<bool>,
+    forgot: bool, // offline at once after Forget; the next good poll (Ethernet, another network) clears it
     frosts: [(Image, Image); 5], // per screen kind (F_*): toast, banner
     // Builder: the library per segment (panel, strip), the highlighted row of each, the cycle,
     // and the PREVIEW debounce (slot per segment, sent 150 ms after the last change)
@@ -565,6 +567,7 @@ thread_local! {
         toast: Timer::default(),
         beat: None,
         b1_wifi: None,
+        forgot: false,
         frosts: Default::default(),
         looks: Default::default(),
         sel: [0, 0],
@@ -596,8 +599,8 @@ fn tick(ui: &AppWindow) {
         // offline: 30 s since the last good poll (`at` starts at launch, so a boot gets the same 30 s for WiFi to
         // join: it lands ~10 s after the boot gate). Going offline shows the effect (NOW / RECENTLY -> screen 0);
         // the Builder and an open album stay put
-        // the Settings WiFi toggle is offline on purpose: at once, not after 30 s
-        let off = ui.get_have_np() && (!ui.get_wifi_on() || a.at.elapsed() > Duration::from_secs(30));
+        // the Settings WiFi toggle / Forget are offline on purpose: at once, not after 30 s
+        let off = ui.get_have_np() && (!ui.get_wifi_on() || a.forgot || a.at.elapsed() > Duration::from_secs(30));
         if off && !ui.get_offline() {
             eprintln!("offline");
             std::thread::spawn(|| post(Msg::Net(wifi::status(), !wifi::has_profile()))); // "Offline" or "Set up WiFi"
@@ -910,6 +913,7 @@ fn apply(ui: &AppWindow, m: Msg) {
                 let mut a = a.borrow_mut();
                 a.np = np;
                 a.at = Instant::now();
+                a.forgot = false;
             });
             album_rows(ui); // the playing track may have changed
             tick(ui);
@@ -1007,6 +1011,7 @@ fn apply(ui: &AppWindow, m: Msg) {
             ui.set_pi_status(s.into());
             ui.set_no_wifi(no);
         }
+        Msg::Forgot => APP.with(|a| a.borrow_mut().forgot = true),
         Msg::Joined(s) => {
             ui.set_wifi_busy(false);
             ui.set_wifi_status(s.into());
@@ -1207,6 +1212,7 @@ fn main() {
             let ui = ui.unwrap();
             wifi_change(&ui, "Forgetting…", || {
                 wifi::forget().map_err(|e| format!("Couldn't forget: {e}"))?;
+                post(Msg::Forgot); // after the link is gone, so a poll already in flight can't clear it
                 Ok(panel(bridge_call("POST", "/wifi", Some(serde_json::json!({ "ssid": "", "psk": "" }))), "Forgotten."))
             });
         }
