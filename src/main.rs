@@ -299,7 +299,7 @@ enum Msg {
     Knob(Knob),
     Scroll(i64),                   // mode-knob detents while the Builder holds the grab
     Done(Result<String, String>), // a Builder save / delete: the status line to show
-    Beat(Option<bool>),            // Board 1 heartbeat: its WiFi flag (None = older firmware)
+    Beat,                          // Board 1 heartbeat
     Nets(Result<Vec<wifi::Net>, String>),
     Net(String, bool),             // this screen's link, no wifi profile
     Joined(String),                // a Settings join finished: the status line
@@ -516,7 +516,7 @@ fn bridge_events(url: String) {
                         Some(d) => post(Msg::Scroll(d)), // grabbed: detents, not a level
                         None => { if let Ok(k) = serde_json::from_value(v) { post(Msg::Knob(k)); } }
                     },
-                    Some("heartbeat") => post(Msg::Beat(v["wifi"].as_bool())),
+                    Some("heartbeat") => post(Msg::Beat),
                     Some("audio") => effects::feed(&v),
                     _ => {}
                 }
@@ -537,7 +537,6 @@ struct App {
     modes_at: Option<Instant>,
     toast: Timer,
     beat: Option<Instant>,
-    b1_wifi: Option<bool>,
     forgot: bool, // offline at once after Forget; the next good poll (Ethernet, another network) clears it
     frosts: [(Image, Image); 5], // per screen kind (F_*): toast, banner
     // Builder: the library per segment (panel, strip), the highlighted row of each, the cycle,
@@ -566,7 +565,6 @@ thread_local! {
         modes_at: None,
         toast: Timer::default(),
         beat: None,
-        b1_wifi: None,
         forgot: false,
         frosts: Default::default(),
         looks: Default::default(),
@@ -609,15 +607,6 @@ fn tick(ui: &AppWindow) {
             }
         }
         ui.set_offline(off);
-        if ui.get_screen() == 4 {
-            ui.set_board_status(match (a.beat, a.b1_wifi) {
-                (None, _) => "Not connected",
-                (Some(t), _) if t.elapsed() > Duration::from_secs(3) => "Not responding",
-                (_, Some(true)) => "On WiFi",
-                (_, Some(false)) => "No WiFi",
-                (_, None) => "Connected",
-            }.into());
-        }
         // EAR_TIMEOUT_MS = 3000, matches Board 2 firmware; armed only once the ear has been heard
         let off = a.beat.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
         if off && !ui.get_banner_on() {
@@ -758,10 +747,7 @@ fn join(ui: &AppWindow, ssid: String, psk: String) {
     std::thread::spawn(move || {
         let r = match wifi::connect(&ssid, &psk) {
             Err(e) => format!("Couldn't join {ssid}: {e}"),
-            Ok(()) => match bridge_call("POST", "/wifi", Some(serde_json::json!({ "ssid": ssid, "psk": psk }))) {
-                Ok(_) => format!("Joined {ssid}. The panel has it too."),
-                Err(e) => format!("Joined {ssid}, but the panel didn't take it ({e}). It gets it again when it restarts."),
-            },
+            Ok(()) => board1(bridge_call("POST", "/wifi", Some(serde_json::json!({ "ssid": ssid, "psk": psk }))), &format!("Joined {ssid}.")),
         };
         eprintln!("wifi: {r}");
         post(Msg::Joined(r));
@@ -780,11 +766,12 @@ fn wifi_change(ui: &AppWindow, doing: &str, f: impl FnOnce() -> Result<String, S
     });
 }
 
-fn panel(r: Result<serde_json::Value, String>, done: &str) -> String {
-    match r {
-        Ok(_) => format!("{done} The panel too."),
-        Err(e) => format!("{done} The panel didn't take it ({e}); it does when it restarts."),
+/// the owner sees one device: Board 1's half stays out of the status line (a miss is re-pushed on its next boot)
+fn board1(r: Result<serde_json::Value, String>, done: &str) -> String {
+    if let Err(e) = r {
+        eprintln!("wifi: board 1 didn't take it ({e}); re-pushed when it restarts");
     }
+    done.into()
 }
 
 fn open_album(ui: &AppWindow, id: String) {
@@ -993,11 +980,7 @@ fn apply(ui: &AppWindow, m: Msg) {
             status(ui, r.unwrap_or_else(|e| e));
             load_modes(true, None); // the column follows the bridge's file, not our guess
         }
-        Msg::Beat(w) => APP.with(|a| {
-            let mut a = a.borrow_mut();
-            a.beat = Some(Instant::now());
-            a.b1_wifi = w;
-        }),
+        Msg::Beat => APP.with(|a| a.borrow_mut().beat = Some(Instant::now())),
         Msg::Nets(r) => {
             ui.set_scanning(false);
             match r {
@@ -1201,7 +1184,7 @@ fn main() {
             save_setting("wifi_off", (!on).into());
             wifi_change(&ui, if on { "Turning WiFi on…" } else { "Turning WiFi off…" }, move || {
                 wifi::set_radio(on)?;
-                Ok(panel(bridge_call("POST", "/radio", Some(serde_json::json!({ "on": on }))),
+                Ok(board1(bridge_call("POST", "/radio", Some(serde_json::json!({ "on": on }))),
                          if on { "WiFi is on." } else { "WiFi is off." }))
             });
         }
@@ -1213,7 +1196,7 @@ fn main() {
             wifi_change(&ui, "Forgetting…", || {
                 wifi::forget().map_err(|e| format!("Couldn't forget: {e}"))?;
                 post(Msg::Forgot); // after the link is gone, so a poll already in flight can't clear it
-                Ok(panel(bridge_call("POST", "/wifi", Some(serde_json::json!({ "ssid": "", "psk": "" }))), "Forgotten."))
+                Ok(board1(bridge_call("POST", "/wifi", Some(serde_json::json!({ "ssid": "", "psk": "" }))), "Forgotten."))
             });
         }
     });

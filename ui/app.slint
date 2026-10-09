@@ -1249,8 +1249,7 @@ component SettingsScreen {
     in property <bool> scanning;
     in property <string> status;        // the last join's outcome
     in property <bool> busy;            // a join is running
-    in property <string> pi;            // this screen's link
-    in property <string> board;         // Board 1's WiFi, from its heartbeat
+    in property <string> pi;            // the link (the Pi's; Board 1 follows it)
     in property <bool> idle-effect;
     in property <bool> wifi-on;
     property <bool> armed;              // Forget tapped once: the next tap forgets
@@ -1317,7 +1316,7 @@ component SettingsScreen {
         background: #ffffff04;
         Rectangle { x: 0; width: 1px; background: #ffffff0f; }
         T { x: 22px; y: 14px; height: 12px; text: "STATUS"; font-size: 12px; font-weight: 600; letter-spacing: 0.16 * 12px; color: #f3f4f699; }
-        for r[i] in [{ k: "Screen", v: pi }, { k: "Panel", v: board }]: Rectangle {
+        for r[i] in [{ k: "Network", v: pi }]: Rectangle {
             x: 22px; y: 44px + i * 34px; width: parent.width - 44px; height: 30px;
             T { x: 0; width: 80px; text: r.k; font-size: 14px; font-weight: 500; color: #f3f4f699; }
             T { x: 80px; width: parent.width - 80px; text: r.v; font-size: 14px; font-weight: 600; overflow: elide; }
@@ -1335,7 +1334,7 @@ component SettingsScreen {
         T { x: 22px; y: 218px; height: 12px; text: "WIFI"; font-size: 12px; font-weight: 600; letter-spacing: 0.16 * 12px; color: #f3f4f699; }
         T {
             x: 22px; y: 240px; width: 190px; height: 50px;
-            text: "Screen and panel. Off: no cloud, no songs";
+            text: "Off: no cloud, no songs";
             font-size: 13px; font-weight: 500; line-height-factor: 1.3 * K.lh; color: #f3f4f6b3;
             wrap: word-wrap; vertical-alignment: top;
         }
@@ -1428,7 +1427,6 @@ export component AppWindow inherits Window {
     in property <bool> wifi-busy;
     in property <bool> wifi-on: true;
     in property <string> pi-status;
-    in property <string> board-status;
     in property <string> kb-ssid;       // non-empty: the keyboard is up for this network
     in property <string> kb-text;
     callback rescan();
@@ -1526,7 +1524,6 @@ export component AppWindow inherits Window {
         status: wifi-status;
         busy: wifi-busy;
         pi: pi-status;
-        board: board-status;
         idle-effect: idle-effect;
         wifi-on: wifi-on;
         rescan => { rescan(); }
