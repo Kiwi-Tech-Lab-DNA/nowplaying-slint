@@ -596,7 +596,8 @@ fn tick(ui: &AppWindow) {
         // offline: 30 s since the last good poll (`at` starts at launch, so a boot gets the same 30 s for WiFi to
         // join: it lands ~10 s after the boot gate). Going offline shows the effect (NOW / RECENTLY -> screen 0);
         // the Builder and an open album stay put
-        let off = ui.get_have_np() && a.at.elapsed() > Duration::from_secs(30);
+        // the Settings WiFi toggle is offline on purpose: at once, not after 30 s
+        let off = ui.get_have_np() && (!ui.get_wifi_on() || a.at.elapsed() > Duration::from_secs(30));
         if off && !ui.get_offline() {
             eprintln!("offline");
             std::thread::spawn(|| post(Msg::Net(wifi::status(), !wifi::has_profile()))); // "Offline" or "Set up WiFi"
@@ -878,6 +879,7 @@ fn show_toast(ui: &AppWindow, ev: Knob, fresh: bool) {
 
 fn apply(ui: &AppWindow, m: Msg) {
     match m {
+        Msg::Np(_) if !ui.get_wifi_on() => {} // WiFi switched off: a poll over Ethernet doesn't bring the song back
         Msg::Np(np) => {
             let (was, first) = (ui.get_playing(), APP.with(|a| a.borrow().np.state.is_empty())); // first poll ever (the boot gate may already be open)
             let playing = np.state == "playing";
