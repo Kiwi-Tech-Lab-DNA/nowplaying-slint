@@ -62,6 +62,9 @@ fn parse(s: &str) -> Vec<Net> {
 }
 
 pub fn connect(ssid: &str, psk: &str) -> Result<(), String> {
+    // a saved profile makes `dev wifi connect` update it, which fails ("key-mgmt: property is missing"):
+    // start clean with the password just typed
+    let _ = nmcli(&["connection", "delete", "id", ssid]);
     // ponytail: the psk is on nmcli's argv for a moment (root-only box); `--ask` on stdin if that ever matters
     let mut a = vec!["-w", "40", "dev", "wifi", "connect", ssid];
     if !psk.is_empty() {
