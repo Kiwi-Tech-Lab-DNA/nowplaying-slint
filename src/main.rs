@@ -732,6 +732,11 @@ fn save(ui: &AppWindow, del: Option<i32>) {
 // ---- Settings ----
 
 fn rescan(ui: &AppWindow) {
+    if !ui.get_wifi_on() {
+        ui.set_nets(ModelRc::default());
+        std::thread::spawn(|| post(Msg::Net(wifi::status(), !wifi::has_profile())));
+        return;
+    }
     if ui.get_scanning() {
         return;
     }
@@ -758,6 +763,24 @@ fn join(ui: &AppWindow, ssid: String, psk: String) {
         post(Msg::Joined(r));
         post(Msg::Net(wifi::status(), !wifi::has_profile()));
     });
+}
+
+/// WiFi off/on and forget: this screen (nmcli) first, then Board 1 (bridge.py -> UART WIFI / empty PROVISION)
+fn wifi_change(ui: &AppWindow, doing: &str, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    ui.set_wifi_busy(true);
+    ui.set_wifi_status(doing.into());
+    std::thread::spawn(move || {
+        let r = f().unwrap_or_else(|e| e);
+        eprintln!("wifi: {r}");
+        post(Msg::Joined(r));
+    });
+}
+
+fn panel(r: Result<serde_json::Value, String>, done: &str) -> String {
+    match r {
+        Ok(_) => format!("{done} The panel too."),
+        Err(e) => format!("{done} The panel didn't take it ({e}); it does when it restarts."),
+    }
 }
 
 fn open_album(ui: &AppWindow, id: String) {
@@ -1090,6 +1113,11 @@ fn main() {
     CTX.set(Ctx { api: api.clone(), bridge: cfg.bridge.clone(), bridge_agent, weak: ui.as_weak(), page: page.clone(), wake: wake_tx, settings: cfg.settings.clone() }).ok();
     let s = load_settings(&cfg.settings);
     ui.set_idle_effect(s["idle_effect"].as_bool().unwrap_or(false));
+    let wifi_off = s["wifi_off"].as_bool().unwrap_or(false);
+    ui.set_wifi_on(!wifi_off);
+    if wifi_off {
+        std::thread::spawn(|| wifi::set_radio(false).map_err(|e| eprintln!("wifi off: {e}")));
+    }
     ui.global::<Fx>().set_variant(s["effect"].as_i64().unwrap_or(0).rem_euclid(3) as i32);
     ui.global::<Fx>().on_step({
         let ui = ui.as_weak();
@@ -1155,6 +1183,30 @@ fn main() {
             let ui = ui.unwrap();
             ui.set_kb_ssid("".into());
             ui.set_kb_text("".into());
+        }
+    });
+    ui.on_wifi_toggle({
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.unwrap();
+            let on = !ui.get_wifi_on();
+            ui.set_wifi_on(on);
+            save_setting("wifi_off", (!on).into());
+            wifi_change(&ui, if on { "Turning WiFi on…" } else { "Turning WiFi off…" }, move || {
+                wifi::set_radio(on)?;
+                Ok(panel(bridge_call("POST", "/radio", Some(serde_json::json!({ "on": on }))),
+                         if on { "WiFi is on." } else { "WiFi is off." }))
+            });
+        }
+    });
+    ui.on_forget({
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.unwrap();
+            wifi_change(&ui, "Forgetting…", || {
+                wifi::forget().map_err(|e| format!("Couldn't forget: {e}"))?;
+                Ok(panel(bridge_call("POST", "/wifi", Some(serde_json::json!({ "ssid": "", "psk": "" }))), "Forgotten."))
+            });
         }
     });
     ui.on_idle_toggle({

@@ -70,10 +70,15 @@ pub fn connect(ssid: &str, psk: &str) -> Result<(), String> {
     nmcli(&a).map(|_| ())
 }
 
+/// connected devices as [TYPE, STATE, CONNECTION]
+fn up() -> Vec<Vec<String>> {
+    let s = nmcli(&["-t", "-f", "TYPE,STATE,CONNECTION", "dev"]).unwrap_or_default();
+    s.lines().map(fields).filter(|f| f.len() >= 3 && f[1] == "connected").collect()
+}
+
 /// this screen's link: "WiFi · kiwi-home", "Ethernet", "kiwi-home + Ethernet" or "Not connected"
 pub fn status() -> String {
-    let s = nmcli(&["-t", "-f", "TYPE,STATE,CONNECTION", "dev"]).unwrap_or_default();
-    let up: Vec<Vec<String>> = s.lines().map(fields).filter(|f| f.len() >= 3 && f[1] == "connected").collect();
+    let up = up();
     let wifi = up.iter().find(|f| f[0] == "wifi").map(|f| f[2].clone());
     let eth = up.iter().any(|f| f[0] == "ethernet");
     match (wifi, eth) {
@@ -82,6 +87,17 @@ pub fn status() -> String {
         (None, true) => "Ethernet".into(),
         (None, false) => "Not connected".into(),
     }
+}
+
+/// delete the connected wifi's profile (its name, not the SSID: they can differ)
+pub fn forget() -> Result<(), String> {
+    let name = up().into_iter().find(|f| f[0] == "wifi").map(|f| f[2].clone()).ok_or("not connected")?;
+    nmcli(&["connection", "delete", "id", &name]).map(|_| ())
+}
+
+/// NM keeps the radio state under /var/lib, which overlayroot wipes on boot: settings.json is the truth
+pub fn set_radio(on: bool) -> Result<(), String> {
+    nmcli(&["radio", "wifi", if on { "on" } else { "off" }]).map(|_| ())
 }
 
 /// NetworkManager has a wifi profile ("Set up WiFi" vs "Offline"); no nmcli counts as set up
