@@ -6,7 +6,7 @@ import "../fonts/Montserrat-Bold.ttf";
 import "../fonts/MontserratTnum-Medium.ttf";   // fonts/tnum.py: font-variant-numeric:tabular-nums
 import "../fonts/MontserratTnum-Bold.ttf";
 import "../fonts/DejaVuSansMono.ttf";          // the Pi's ui-monospace
-import { Fx, Ridge, EffectProto } from "proto_effects.slint"; // PROTOTYPE (NP_EFFECT)
+import { Fx, Ridge, Effect } from "effects.slint";
 export { Fx, Ridge }
 
 global K {
@@ -37,6 +37,7 @@ export struct Tile { img: image, cur: bool }
 export struct Row { num: string, title: string, heard: bool, cur: bool }
 export struct Look { slot: int, name: string, audio: bool }   // one library mode (Builder picker row)
 export struct Preset { slot: int, name: string }               // one built preset (the knob's cycle)
+export struct Net { ssid: string, signal: int, secure: bool, cur: bool, only5: bool }  // one WiFi network (Settings)
 
 // CSS: line-height:1 text box; the glyphs sit centred in a box exactly font-size tall
 component T inherits Text {
@@ -161,7 +162,9 @@ component Tab {
 component Tabs {
     in property <int> screen;
     in property <string> clock;
+    in property <string> net;       // "", "Offline" or "Set up WiFi": left of the clock, tappable -> Settings
     callback go(int);
+    callback settings();
     callback swiped(length);
     width: 800px;
     height: 60px;
@@ -184,6 +187,21 @@ component Tabs {
         color: #f3f4f680;
         x: 768px - self.width;
         y: 30px - 6.5px;
+    }
+    if net != "": Rectangle {
+        x: clk.x - 10px - 7px - 14px - lbl.width - 12px;
+        width: lbl.width + 24px;
+        lbl := T {
+            x: 12px;
+            y: 30px - 6.5px;
+            text: net;
+            font-size: 13px;
+            height: 13px;
+            font-weight: 600;
+            letter-spacing: 0.04 * 13px;
+            color: #f3f4f661;
+        }
+        Tap { tapped => { settings(); } }
     }
     Image {
         x: clk.x - 10px - 7px - 8px;
@@ -1137,6 +1155,187 @@ component Toast {
     }
 }
 
+
+// gear, bottom-right of screen 0 (NOW / Listening / the effect) -> Settings
+component Gear {
+    callback tap();
+    x: 800px - 60px;
+    y: 480px - 60px;
+    width: 60px;
+    height: 60px;
+    Icon {
+        x: 18px; y: 18px; width: 24px; height: 24px; sw: 1.8;
+        stroke: #f3f4f661;
+        commands: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z M15 12 A3 3 0 1 1 9 12 A3 3 0 1 1 15 12";
+    }
+    Tap { tapped => { tap(); } }
+}
+
+component Key inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;      // drawn: Montserrat has no ⇧ / ⌫ and the Pi has no fallback font
+    in property <bool> dark;
+    callback hit();
+    border-radius: 8px;
+    background: ta.pressed ? #ffffff40 : dark ? #ffffff0f : #ffffff1f;
+    if icon == "": T { text: label; font-size: 20px; font-weight: 500; horizontal-alignment: center; }
+    if icon != "": Icon { x: (parent.width - 24px) / 2; y: (parent.height - 24px) / 2; width: 24px; height: 24px; stroke: K.fg; commands: icon; }
+    ta := TouchArea { clicked => { hit(); } }
+}
+
+// on-screen QWERTY (linuxkms has no input method): the password for `ssid`. Shift is one-shot.
+component Keyboard {
+    in property <string> ssid;
+    in property <string> text;
+    callback type(string);
+    callback back();
+    callback join();
+    callback cancel();
+    property <int> layer;   // 0 letters, 1 shifted, 2 symbols
+    property <[[string]]> letters: [["1","2","3","4","5","6","7","8","9","0"], ["q","w","e","r","t","y","u","i","o","p"],
+                                    ["a","s","d","f","g","h","j","k","l"], ["z","x","c","v","b","n","m"]];
+    property <[[string]]> symbols: [["1","2","3","4","5","6","7","8","9","0"], ["!","@","#","$","%","^","&","*","(",")"],
+                                    ["-","_","=","+","[","]","{","}","\\","|"], [";",":","'","\"",",",".","?","/","`","~","<",">"]];
+    width: 800px;
+    height: 480px;
+    Rectangle { background: #0a0b0e; }
+    TouchArea { }   // swallow taps meant for the screen underneath
+    T { x: 32px; y: 22px; height: 14px; text: "Password for " + ssid; font-size: 14px; font-weight: 600; color: #f3f4f699; }
+    T {
+        x: 800px - 32px - self.width; y: 14px; height: 30px;
+        text: "Cancel"; font-size: 14px; font-weight: 600; color: K.ac;
+        TouchArea { clicked => { cancel(); } }
+    }
+    Rectangle {
+        x: 32px; y: 52px; width: 736px; height: 52px;
+        border-radius: 10px;
+        background: #ffffff0f;
+        border-width: 1px;
+        border-color: K.ac;
+        // plain text, not dots: typed on a 7" screen in your own home, a typo is the bigger risk
+        T { x: 16px; width: parent.width - 32px; text: text + (Math.mod(animation-tick() / 1s, 1) < 0.5 ? "|" : " "); font-family: K.tnum; font-size: 20px; overflow: elide; }
+    }
+    VerticalLayout {
+        x: 8px; y: 132px; width: 784px; height: 340px;
+        spacing: 6px;
+        for row[r] in (layer == 2 ? symbols : letters): HorizontalLayout {
+            spacing: 6px;
+            alignment: center;
+            if r == 3 && layer != 2: Key { width: 104px; dark: layer != 1; icon: "M9 18v-6H5l7-7 7 7h-4v6H9z"; hit => { layer = layer == 1 ? 0 : 1; } }
+            for k in row: Key {
+                width: 72px;
+                label: layer == 1 ? k.to-uppercase() : k;
+                hit => { type(self.label); if (layer == 1) { layer = 0; } }
+            }
+            if r == 3: Key { width: 104px; dark: true; icon: "M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z M18 9l-6 6 M12 9l6 6"; hit => { back(); } }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Key { width: 140px; dark: true; label: layer == 2 ? "abc" : "?123"; hit => { layer = layer == 2 ? 0 : 2; } }
+            Key { label: "space"; hit => { type(" "); } }
+            Key { width: 180px; label: "Join"; background: text.character-count >= 8 ? K.ac : #00c8e640; hit => { if (text.character-count >= 8) { join(); } } }
+        }
+    }
+}
+
+// Settings: WiFi networks (tap -> keyboard -> join, for this screen and the panel), status, idle effect
+component SettingsScreen {
+    width: 800px;
+    height: 480px;
+    in property <[Net]> nets;
+    in property <bool> scanning;
+    in property <string> status;        // the last join's outcome
+    in property <bool> busy;            // a join is running
+    in property <string> pi;            // this screen's link
+    in property <string> board;         // Board 1's WiFi, from its heartbeat
+    in property <bool> idle-effect;
+    callback rescan();
+    callback pick(int);
+    callback idle-toggle();
+
+    T { x: 22px; y: 74px; height: 12px; text: scanning ? "WIFI · SCANNING…" : "WIFI"; font-size: 12px; font-weight: 600; letter-spacing: 0.16 * 12px; color: #f3f4f699; }
+    Rectangle { x: 22px; y: 94px; width: 480px - 44px; height: 2px; border-radius: 1px; background: #ffffff0f; }
+    Tap { x: 0; y: 60px; width: 480px; height: 40px; tapped => { rescan(); } }
+    Flickable {
+        x: 0; y: 100px; width: 480px; height: 380px;
+        content-height: 36px + nets.length * 46px;
+        for n[i] in nets: Rectangle {
+            x: 12px;
+            y: 12px + i * 46px;
+            width: parent.width - 24px;
+            height: 46px;
+            border-radius: 9px;
+            background: n.cur ? #ffffff0f : transparent;
+            T {
+                x: 14px;
+                width: parent.width - 14px - 150px;
+                text: n.ssid;
+                font-size: 16px;
+                font-weight: n.cur ? 600 : 500;
+                color: n.cur ? #fbfbfd : #f3f4f6d1;
+                overflow: elide;
+            }
+            // the panel (ESP32) is 2.4 GHz only: say so rather than strand it
+            T {
+                x: parent.width - 150px; width: 90px;
+                text: n.cur ? "Connected" : n.only5 ? "5 GHz only" : "";
+                font-size: 12px; font-weight: 600;
+                color: n.cur ? K.ac : #e9b765;
+                horizontal-alignment: right;
+            }
+            if n.secure: Icon {
+                x: parent.width - 52px; y: 16px; width: 14px; height: 14px; sw: 2.2;
+                stroke: #f3f4f680;
+                commands: "M7 11V7a5 5 0 0 1 10 0v4 M5 11h14v10H5z";
+            }
+            for b in 4: Rectangle {
+                x: parent.width - 32px + b * 5px;
+                y: 30px - 4px - b * 3px;
+                width: 3px;
+                height: 4px + b * 3px;
+                border-radius: 1px;
+                background: n.signal > b * 25 ? #f3f4f6b3 : #f3f4f633;
+            }
+            TouchArea { enabled: !busy; clicked => { pick(i); } }
+        }
+    }
+    Rectangle {
+        x: 480px; y: 60px; width: 320px; height: 420px;
+        background: #ffffff04;
+        Rectangle { x: 0; width: 1px; background: #ffffff0f; }
+        T { x: 22px; y: 14px; height: 12px; text: "STATUS"; font-size: 12px; font-weight: 600; letter-spacing: 0.16 * 12px; color: #f3f4f699; }
+        for r[i] in [{ k: "Screen", v: pi }, { k: "Panel", v: board }]: Rectangle {
+            x: 22px; y: 44px + i * 34px; width: parent.width - 44px; height: 30px;
+            T { x: 0; width: 80px; text: r.k; font-size: 14px; font-weight: 500; color: #f3f4f699; }
+            T { x: 80px; width: parent.width - 80px; text: r.v; font-size: 14px; font-weight: 600; overflow: elide; }
+        }
+        T {
+            x: 22px; y: 120px; width: parent.width - 44px; height: 70px;
+            text: status;
+            font-size: 13px; font-weight: 500;
+            line-height-factor: 1.3 * K.lh;
+            color: #f3f4f6b3;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+        Rectangle { x: 22px; y: 300px; width: parent.width - 44px; height: 1px; background: #ffffff0f; }
+        T { x: 22px; y: 318px; height: 12px; text: "IDLE EFFECT"; font-size: 12px; font-weight: 600; letter-spacing: 0.16 * 12px; color: #f3f4f699; }
+        T {
+            x: 22px; y: 340px; width: 190px; height: 50px;
+            text: "Show the effect, not Listening, when nothing plays";
+            font-size: 13px; font-weight: 500; line-height-factor: 1.3 * K.lh; color: #f3f4f6b3;
+            wrap: word-wrap; vertical-alignment: top;
+        }
+        Rectangle {
+            x: parent.width - 22px - 52px; y: 344px; width: 52px; height: 30px;
+            border-radius: 15px;
+            background: idle-effect ? K.ac : #ffffff26;
+            Rectangle { x: idle-effect ? 24px : 2px; y: 2px; width: 26px; height: 26px; border-radius: 13px; background: #fbfbfd; }
+            TouchArea { clicked => { idle-toggle(); } }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     width: 800px;
     height: 480px;
@@ -1144,8 +1343,12 @@ export component AppWindow inherits Window {
     title: "Now Playing";
     default-font-family: "Montserrat";
 
-    in property <int> screen;     // 0 now, 1 recently, 2 album, 3 builder
-    in property <bool> have-np;   // first /nowplaying landed
+    in property <int> screen;     // 0 now, 1 recently, 2 album, 3 builder, 4 settings
+    in property <bool> have-np;   // first /nowplaying landed (or the 10 s boot gate opened)
+    in property <bool> offline;   // no good /nowplaying for 30 s (or none since the boot gate)
+    in property <bool> no-wifi;   // NetworkManager has no wifi profile
+    in-out property <bool> idle-effect; // settings.json: online-idle shows the effect, not Listening
+    out property <bool> fx-shown: have-np && screen == 0 && (offline || (!playing && idle-effect));
     in property <bool> playing;
     in property <string> clock;
     in property <image> cover;
@@ -1189,7 +1392,24 @@ export component AppWindow inherits Window {
     in property <image> badge-frost;
     in property <image> toast-frost;
     in property <image> banner-frost;
+    // Settings
+    in property <[Net]> nets;
+    in property <bool> scanning;
+    in property <string> wifi-status;
+    in property <bool> wifi-busy;
+    in property <string> pi-status;
+    in property <string> board-status;
+    in property <string> kb-ssid;       // non-empty: the keyboard is up for this network
+    in property <string> kb-text;
+    callback rescan();
+    callback pick-net(int);
+    callback idle-toggle();
+    callback kb-type(string);
+    callback kb-back();
+    callback kb-join();
+    callback kb-cancel();
     callback go(int);
+    callback settings();
     callback swipe(length);
     callback open(int);
     callback recheck();
@@ -1205,7 +1425,7 @@ export component AppWindow inherits Window {
     public function banner-restart() { banner-t0 = animation-tick(); }
 
     if !have-np: BootScreen { }
-    if have-np && screen == 0 && playing: NowScreen {
+    if have-np && screen == 0 && playing && !fx-shown: NowScreen {
         cover: cover;
         backdrop: backdrop;
         title: np-title;
@@ -1218,9 +1438,9 @@ export component AppWindow inherits Window {
         frost: now-frost;
         recheck => { recheck(); }
     }
-    if have-np && screen == 0 && !playing && !Fx.on: IdleScreen { }
-    if have-np && screen == 0 && !playing && Fx.on: Rectangle { // PROTOTYPE
-        EffectProto { }
+    if have-np && screen == 0 && !playing && !fx-shown: IdleScreen { }
+    if fx-shown: Rectangle {
+        Effect { }
         // swipe between looks (wraps), same ±40 px threshold as the mosaic
         Tap { swiped(dx) => { if dx < -40px { Fx.step(1); } else if dx > 40px { Fx.step(-1); } } }
     }
@@ -1268,15 +1488,38 @@ export component AppWindow inherits Window {
         del(i) => { del-preset(i); }
         save => { save(); }
     }
+    if have-np && screen == 4: SettingsScreen {
+        nets: nets;
+        scanning: scanning;
+        status: wifi-status;
+        busy: wifi-busy;
+        pi: pi-status;
+        board: board-status;
+        idle-effect: idle-effect;
+        rescan => { rescan(); }
+        pick(i) => { pick-net(i); }
+        idle-toggle => { idle-toggle(); }
+    }
+    if have-np && screen == 0: Gear { tap => { settings(); } }
     if have-np && (screen != 2 || album-state == 0): Tabs {
         x: 0;
         y: 0;
         screen: screen;
         clock: clock;
+        net: !offline ? "" : no-wifi ? "Set up WiFi" : "Offline";
         go(s) => { go(s); }
+        settings => { settings(); }
         swiped(dx) => { if (screen == 1) { swipe(dx); } }
     }
 
+    if kb-ssid != "": Keyboard {
+        ssid: kb-ssid;
+        text: kb-text;
+        type(k) => { kb-type(k); }
+        back => { kb-back(); }
+        join => { kb-join(); }
+        cancel => { kb-cancel(); }
+    }
     if toast-on: Toast {
         kind: toast-kind;
         meta: toast-meta;

@@ -1,44 +1,29 @@
-// PROTOTYPE — offline effect screen variants (nowplaying-project/docs/offline-mode.md, build step 1).
-// NP_EFFECT=A|B|C turns it on (idle screen -> effect, ←/→ or the yellow pill switch). Audio: the desktop mic via
-// pw-record -> 16 log bands, standing in for Board 1's GEQ bins over UART; NP_FAKE=1 (or no pw-record) = synthetic
-// 120 BPM. Throwaway: delete the losers + the switcher once Doug picks one.
+// Offline / idle effect screen (nowplaying-project/docs/offline-mode.md): three looks (Halo, Lava, Ridges), swiped
+// like the mosaic. Fed by Board 1's GEQ bins (bridge.py SSE `audio`, ~25 Hz); no frame for 1 s (Board 1 silent or
+// unplugged) -> an ambient drift. Runs only while the screen is shown (`fx-shown`).
 use crate::{AppWindow, Fx, Ridge};
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const NB: usize = 16;
-type Bins = Arc<Mutex<([f32; NB], f32)>>; // bands 0..1, volume 0..1
+// the last AUDIO frame: when, bins 0..1, volume 0..1, Board 1's peak flag
+static AUDIO: Mutex<Option<(Instant, [f32; NB], f32, bool)>> = Mutex::new(None);
 
-pub fn start(ui: &AppWindow, settings: String) -> Option<Timer> {
-    let v = std::env::var("NP_EFFECT").ok()?;
-    let fx = ui.global::<Fx>();
-    fx.set_on(true);
-    // the last look swiped to wins over NP_EFFECT's
-    let saved = std::fs::read_to_string(&settings).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    let start = match v.as_str() { "B" | "b" => 1, "C" | "c" => 2, _ => 0 };
-    fx.set_variant(saved.as_ref().and_then(|j| j["effect"].as_i64()).map_or(start, |e| e.rem_euclid(3) as i32));
-    fx.on_step({
-        let ui = ui.as_weak();
-        move |d| {
-            let fx = ui.unwrap();
-            let fx = fx.global::<Fx>();
-            let n = (fx.get_variant() + d).rem_euclid(3);
-            fx.set_variant(n);
-            // ponytail: rewrites the whole file — only key so far (idle_effect joins it in build step 4)
-            let tmp = format!("{settings}.tmp");
-            if let Err(e) = std::fs::write(&tmp, format!("{{\"effect\": {n}}}")).and_then(|_| std::fs::rename(&tmp, &settings)) {
-                eprintln!("{settings}: {e}");
-            }
-        }
-    });
-    let bins: Bins = Arc::default();
-    let src = if std::env::var("NP_FAKE").is_err() && mic(bins.clone()) { "mic" } else { "synth" };
+/// an SSE `audio` event {bins[16], volume, peak} (u8s)
+pub fn feed(v: &serde_json::Value) {
+    let Some(b) = v["bins"].as_array() else { return };
+    let mut bins = [0f32; NB];
+    for (o, x) in bins.iter_mut().zip(b) {
+        *o = x.as_f64().unwrap_or(0.0) as f32 / 255.0;
+    }
+    let vol = v["volume"].as_f64().unwrap_or(0.0) as f32 / 255.0;
+    *AUDIO.lock().unwrap() = Some((Instant::now(), bins, vol, v["peak"].as_i64().unwrap_or(0) != 0));
+}
 
+pub fn start(ui: &AppWindow) -> Timer {
     let mut st = State::default();
     let t0 = Instant::now();
     let timer = Timer::default();
@@ -46,21 +31,22 @@ pub fn start(ui: &AppWindow, settings: String) -> Option<Timer> {
         let ui = ui.as_weak();
         move || {
             let ui = ui.unwrap();
+            if !ui.get_fx_shown() {
+                return;
+            }
             let fx = ui.global::<Fx>();
             let t = t0.elapsed().as_secs_f32();
-            let (raw, vol) = if src == "mic" { *bins.lock().unwrap() } else { synth(t) };
-            let w = Instant::now();
-            st.update(&raw, vol, t);
+            let live = AUDIO.lock().unwrap().filter(|a| a.0.elapsed() < Duration::from_secs(1));
+            let (raw, vol, peak) = live.map_or_else(|| ambient(t), |(_, b, v, p)| (b, v, p));
+            st.update(&raw, vol, peak, t);
             match fx.get_variant() {
                 0 => st.halo(&fx, t),
                 1 => st.lava(&fx),
                 _ => st.ridges(&fx),
             }
-            st.ms = st.ms * 0.95 + w.elapsed().as_secs_f32() * 1000.0 * 0.05;
-            fx.set_info(format!("{src} · {:.1} ms", st.ms).into());
         }
     });
-    Some(timer)
+    timer
 }
 
 #[derive(Default)]
@@ -74,11 +60,10 @@ struct State {
     hist: VecDeque<Vec<f32>>,
     jitter: u32,
     tick: u32,
-    ms: f32,
 }
 
 impl State {
-    fn update(&mut self, raw: &[f32; NB], vol: f32, t: f32) {
+    fn update(&mut self, raw: &[f32; NB], vol: f32, peak: bool, t: f32) {
         let dt = (t - self.last).clamp(0.0, 0.1);
         self.last = t;
         for (s, r) in self.s.iter_mut().zip(raw) {
@@ -86,7 +71,7 @@ impl State {
         }
         let bass = (raw[0] + raw[1] + raw[2]) / 3.0;
         self.beat *= 0.86;
-        if bass > self.bass_avg * 1.35 && bass > 0.35 && self.beat < 0.3 {
+        if (peak || bass > self.bass_avg * 1.35 && bass > 0.35) && self.beat < 0.3 {
             self.beat = 1.0;
         }
         self.bass_avg = self.bass_avg * 0.97 + bass * 0.03;
@@ -206,74 +191,14 @@ fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
     [((r + m) * 255.0) as u8, ((g + m) * 255.0) as u8, ((b + m) * 255.0) as u8]
 }
 
-// 120 BPM kick + wandering mids + hats
-fn synth(t: f32) -> ([f32; NB], f32) {
-    let kick = (-(t * 2.0).fract() * 9.0).exp();
-    let hat = (-((t * 4.0 + 0.5).fract()) * 18.0).exp();
+// Board 1 silent: slow wandering mids, no beat
+fn ambient(t: f32) -> ([f32; NB], f32, bool) {
+    let t = t * 0.5;
     let mut b = [0f32; NB];
     for (i, v) in b.iter_mut().enumerate() {
         let f = i as f32 / (NB - 1) as f32;
         let mid = 0.45 + 0.3 * (t * 0.7 + f * 5.0).sin() * (t * 0.31 + f * 2.0).cos();
-        *v = (kick * (1.0 - f).powi(2) + mid * (1.0 - (f - 0.5).abs() * 1.4).max(0.0) * 0.7 + hat * f.powi(3)).clamp(0.0, 1.0);
+        *v = (mid * (1.0 - (f - 0.5).abs() * 1.4).max(0.0) * 0.7).clamp(0.0, 1.0);
     }
-    (b, 0.5 + 0.4 * kick)
-}
-
-// desktop mic -> 16 log bands (50 Hz..8 kHz), Goertzel on a Hann window, auto-gain
-fn mic(out: Bins) -> bool {
-    const SR: f32 = 22050.0;
-    const N: usize = 1024;
-    let Ok(mut child) = Command::new("pw-record")
-        .args(["--rate", "22050", "--channels", "1", "--format", "s16", "-"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let mut pipe = child.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        let _child = child;
-        let win: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / N as f32).cos()).collect();
-        // 4 probe frequencies per band
-        let probes: Vec<Vec<f32>> = (0..NB)
-            .map(|b| (0..4).map(|k| 50.0 * (160f32).powf((b as f32 + (k as f32 + 0.5) / 4.0) / NB as f32)).collect())
-            .collect();
-        let mut ring = vec![0f32; N];
-        let mut raw = [0u8; 1024]; // 512 samples
-        let mut peak = 1e-3f32;
-        loop {
-            if pipe.read_exact(&mut raw).is_err() {
-                return;
-            }
-            ring.drain(..512);
-            ring.extend(raw.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0));
-            let xs: Vec<f32> = ring.iter().zip(&win).map(|(x, w)| x * w).collect();
-            let mut bands = [0f32; NB];
-            for (b, fs) in bands.iter_mut().zip(&probes) {
-                let p: f32 = fs
-                    .iter()
-                    .map(|f| {
-                        let c = 2.0 * (2.0 * PI * f / SR).cos();
-                        let (mut s1, mut s2) = (0f32, 0f32);
-                        for x in &xs {
-                            let s0 = x + c * s1 - s2;
-                            s2 = s1;
-                            s1 = s0;
-                        }
-                        s1 * s1 + s2 * s2 - c * s1 * s2
-                    })
-                    .sum();
-                *b = (1.0 + p * 50.0).ln();
-            }
-            let mx = bands.iter().cloned().fold(0.0, f32::max);
-            peak = (peak * 0.998).max(mx).max(0.5);
-            let rms = (ring.iter().map(|x| x * x).sum::<f32>() / N as f32).sqrt();
-            for b in bands.iter_mut() {
-                *b = (*b / peak - 0.15).max(0.0) / 0.85;
-            }
-            *out.lock().unwrap() = (bands, (rms * 8.0).min(1.0));
-        }
-    });
-    true
+    (b, 0.3, false)
 }

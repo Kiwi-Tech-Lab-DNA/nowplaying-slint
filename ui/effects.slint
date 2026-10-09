@@ -1,12 +1,9 @@
-// PROTOTYPE — offline effect screen variants (nowplaying-project/docs/offline-mode.md, build step 1).
-// Throwaway: shown only when NP_EFFECT is set; delete the losers + the switcher once Doug picks one.
+// Offline / idle effect screen (nowplaying-project/docs/offline-mode.md); src/effects.rs drives it.
 
 export struct Ridge { fill: string, line: string }
 
 export global Fx {
     in-out property <int> variant;      // 0 halo, 1 lava, 2 ridges
-    in property <bool> on;              // NP_EFFECT set
-    in property <string> info;          // switcher label: source + fps
     // A halo
     in property <string> spokes;        // SVG path, 800x480 viewbox
     in property <float> core;           // 0..1 bass pulse
@@ -15,7 +12,7 @@ export global Fx {
     in property <image> field;
     // C ridges
     in property <[Ridge]> ridges;       // back -> front
-    callback step(int);
+    callback step(int);                 // swipe: next / previous look (wraps), saved to settings.json
 }
 
 component Halo {
@@ -65,21 +62,12 @@ component Ridges {
     }
 }
 
-export component EffectProto {
+export component Effect {
     width: 800px;
     height: 480px;
     if Fx.variant == 0: Halo { x: 0; y: 0; }
     if Fx.variant == 1: Lava { x: 0; y: 0; }
     if Fx.variant == 2: Ridges { x: 0; y: 0; }
-    // switcher: prototype chrome, not part of the design
-    fs := FocusScope {
-        key-pressed(e) => {
-            if e.text == Key.LeftArrow { Fx.step(-1); return accept; }
-            if e.text == Key.RightArrow { Fx.step(1); return accept; }
-            reject
-        }
-    }
-    init => { fs.focus(); }
     // page dots, same as the Recently mosaic's
     HorizontalLayout {
         y: 452px;

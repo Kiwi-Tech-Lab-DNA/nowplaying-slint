@@ -1,0 +1,99 @@
+// Settings screen WiFi (nowplaying-project/docs/offline-mode.md): nmcli for the Pi (np-slint runs as root, so no
+// polkit); the caller then hands the credentials to bridge.py (POST /wifi) for Board 1. Every call blocks.
+// NP_NMCLI points at a stand-in for the desktop (no WiFi radio there).
+use std::process::Command;
+
+pub struct Net {
+    pub ssid: String,
+    pub signal: i32,
+    pub secure: bool,
+    pub cur: bool,
+    pub only5: bool, // no 2.4 GHz AP seen: the panel (ESP32) can't join it
+}
+
+fn nmcli(args: &[&str]) -> Result<String, String> {
+    let bin = std::env::var("NP_NMCLI").unwrap_or_else(|_| "nmcli".into());
+    let o = Command::new(bin).args(args).output().map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).into())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr).trim().trim_start_matches("Error: ").into())
+    }
+}
+
+// -t output: ':' separates fields, a ':' inside a value comes escaped as '\:'
+fn fields(line: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut it = line.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => out.last_mut().unwrap().extend(it.next()),
+            ':' => out.push(String::new()),
+            c => out.last_mut().unwrap().push(c),
+        }
+    }
+    out
+}
+
+/// one row per SSID (APs and bands merged), connected first, then by signal
+pub fn scan() -> Result<Vec<Net>, String> {
+    let s = nmcli(&["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,FREQ", "dev", "wifi", "list", "--rescan", "yes"])?;
+    Ok(parse(&s))
+}
+
+fn parse(s: &str) -> Vec<Net> {
+    let mut nets: Vec<Net> = Vec::new();
+    for f in s.lines().map(fields) {
+        if f.len() < 5 || f[1].is_empty() {
+            continue; // hidden network
+        }
+        let i = nets.iter().position(|n| n.ssid == f[1]).unwrap_or_else(|| {
+            nets.push(Net { ssid: f[1].clone(), signal: 0, secure: false, cur: false, only5: true });
+            nets.len() - 1
+        });
+        let n = &mut nets[i];
+        n.signal = n.signal.max(f[2].parse().unwrap_or(0));
+        n.secure |= !f[3].is_empty() && f[3] != "--";
+        n.cur |= f[0] == "*";
+        n.only5 &= !f[4].starts_with('2'); // "2437 MHz"
+    }
+    nets.sort_by(|a, b| b.cur.cmp(&a.cur).then(b.signal.cmp(&a.signal)));
+    nets
+}
+
+pub fn connect(ssid: &str, psk: &str) -> Result<(), String> {
+    // ponytail: the psk is on nmcli's argv for a moment (root-only box); `--ask` on stdin if that ever matters
+    let mut a = vec!["-w", "40", "dev", "wifi", "connect", ssid];
+    if !psk.is_empty() {
+        a.extend(["password", psk]);
+    }
+    nmcli(&a).map(|_| ())
+}
+
+/// this screen's link: "WiFi · kiwi-home", "Ethernet", "kiwi-home + Ethernet" or "Not connected"
+pub fn status() -> String {
+    let s = nmcli(&["-t", "-f", "TYPE,STATE,CONNECTION", "dev"]).unwrap_or_default();
+    let up: Vec<Vec<String>> = s.lines().map(fields).filter(|f| f.len() >= 3 && f[1] == "connected").collect();
+    let wifi = up.iter().find(|f| f[0] == "wifi").map(|f| f[2].clone());
+    let eth = up.iter().any(|f| f[0] == "ethernet");
+    match (wifi, eth) {
+        (Some(w), true) => format!("{w} + Ethernet"),
+        (Some(w), false) => format!("WiFi · {w}"),
+        (None, true) => "Ethernet".into(),
+        (None, false) => "Not connected".into(),
+    }
+}
+
+/// NetworkManager has a wifi profile ("Set up WiFi" vs "Offline"); no nmcli counts as set up
+pub fn has_profile() -> bool {
+    nmcli(&["-t", "-f", "TYPE", "connection", "show"]).map_or(true, |s| s.lines().any(|l| l == "802-11-wireless"))
+}
+
+#[test]
+fn parse_merges_bands_and_escapes() {
+    let n = parse("*:kiwi-home:70:WPA2:5180 MHz\n :kiwi-home:82:WPA2:2437 MHz\n :fast\\:5g:90:WPA2:5745 MHz\n ::40:WPA2:2412 MHz\n :cafe:30::2462 MHz\n");
+    assert_eq!(n.len(), 3);
+    assert!(n[0].ssid == "kiwi-home" && n[0].cur && n[0].signal == 82 && !n[0].only5 && n[0].secure);
+    assert!(n[1].ssid == "fast:5g" && n[1].only5);
+    assert!(n[2].ssid == "cafe" && !n[2].secure);
+}

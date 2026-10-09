@@ -3,7 +3,7 @@
 // bridge and RE-CHECK requests run on their own short threads. The UI thread only sets properties.
 use image::{imageops, imageops::FilterType, DynamicImage, RgbaImage};
 use serde::{de::DeserializeOwned, Deserialize};
-use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
@@ -12,7 +12,8 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 slint::include_modules!();
-mod proto_effects; // PROTOTYPE (NP_EFFECT)
+mod effects;
+mod wifi;
 
 type Buf = SharedPixelBuffer<Rgba8Pixel>;
 
@@ -29,7 +30,7 @@ struct Config {
     #[serde(default = "catalog")]
     catalog: String, // the cloud's enabled subset of the library (+ labels), cached by sync(); preferred over `library`
     #[serde(default = "settings")]
-    settings: String, // the app's own settings (the effect look); docs/offline-mode.md in nowplaying-project
+    settings: String, // the app's own settings {effect, idle_effect}; docs/offline-mode.md in nowplaying-project
 }
 fn poll_ms() -> u64 {
     4000
@@ -298,7 +299,10 @@ enum Msg {
     Knob(Knob),
     Scroll(i64),                   // mode-knob detents while the Builder holds the grab
     Done(Result<String, String>), // a Builder save / delete: the status line to show
-    Beat,
+    Beat(Option<bool>),            // Board 1 heartbeat: its WiFi flag (None = older firmware)
+    Nets(Result<Vec<wifi::Net>, String>),
+    Net(String, bool),             // this screen's link, no wifi profile
+    Joined(String),                // a Settings join finished: the status line
 }
 
 // what the UI-side helpers need to start requests and post results back
@@ -309,6 +313,7 @@ struct Ctx {
     weak: slint::Weak<AppWindow>,
     page: Arc<AtomicUsize>,
     wake: mpsc::Sender<()>,
+    settings: String,
 }
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
@@ -334,6 +339,21 @@ fn bridge_call(method: &str, path: &str, body: Option<serde_json::Value>) -> Res
     } else {
         Err(v["error"].as_str().map(String::from).unwrap_or_else(|| format!("bridge: HTTP {}", r.status())))
     }
+}
+
+/// settings.json holds several keys: read-modify-write so one setting doesn't drop another
+fn save_setting(key: &str, v: serde_json::Value) {
+    let path = &CTX.get().unwrap().settings;
+    let mut j = load_settings(path);
+    j[key] = v;
+    let tmp = format!("{path}.tmp");
+    if let Err(e) = std::fs::write(&tmp, j.to_string()).and_then(|_| std::fs::rename(&tmp, path)) {
+        eprintln!("{path}: {e}");
+    }
+}
+fn load_settings(path: &str) -> serde_json::Value {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok())
+        .filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}))
 }
 
 /// Board 1 streams the mode knob instead of applying it while the Builder is open
@@ -482,7 +502,7 @@ fn worker(api: Api, poll: u64, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>)
     }
 }
 
-/// bridge.py's SSE stream: knob events -> toast, heartbeats -> mic banner. Reconnects like EventSource.
+/// bridge.py's SSE stream: knob events -> toast, heartbeats -> mic banner, audio -> the effect. Reconnects like EventSource.
 fn bridge_events(url: String) {
     let agent: ureq::Agent = ureq::Agent::config_builder().build().into(); // no timeout: it's a stream
     loop {
@@ -495,7 +515,8 @@ fn bridge_events(url: String) {
                         Some(d) => post(Msg::Scroll(d)), // grabbed: detents, not a level
                         None => { if let Ok(k) = serde_json::from_value(v) { post(Msg::Knob(k)); } }
                     },
-                    Some("heartbeat") => post(Msg::Beat),
+                    Some("heartbeat") => post(Msg::Beat(v["wifi"].as_bool())),
+                    Some("audio") => effects::feed(&v),
                     _ => {}
                 }
             }
@@ -515,6 +536,7 @@ struct App {
     modes_at: Option<Instant>,
     toast: Timer,
     beat: Option<Instant>,
+    b1_wifi: Option<bool>,
     frosts: [(Image, Image); 5], // per screen kind (F_*): toast, banner
     // Builder: the library per segment (panel, strip), the highlighted row of each, the cycle,
     // and the PREVIEW debounce (slot per segment, sent 150 ms after the last change)
@@ -542,6 +564,7 @@ thread_local! {
         modes_at: None,
         toast: Timer::default(),
         beat: None,
+        b1_wifi: None,
         frosts: Default::default(),
         looks: Default::default(),
         sel: [0, 0],
@@ -581,6 +604,25 @@ fn tick(ui: &AppWindow) {
     ui.set_clock(clock().into());
     APP.with(|a| {
         let a = a.borrow();
+        // offline: 30 s since the last good poll, or none at all once the boot gate is open. Going offline
+        // shows the effect (NOW / RECENTLY -> screen 0); the Builder and an open album stay put
+        let off = ui.get_have_np() && (a.np.state.is_empty() || a.at.elapsed() > Duration::from_secs(30));
+        if off && !ui.get_offline() {
+            eprintln!("offline");
+            if ui.get_screen() <= 1 {
+                ui.set_screen(0);
+            }
+        }
+        ui.set_offline(off);
+        if ui.get_screen() == 4 {
+            ui.set_board_status(match (a.beat, a.b1_wifi) {
+                (None, _) => "Not connected",
+                (Some(t), _) if t.elapsed() > Duration::from_secs(3) => "Not responding",
+                (_, Some(true)) => "On WiFi",
+                (_, Some(false)) => "No WiFi",
+                (_, None) => "Connected",
+            }.into());
+        }
         // EAR_TIMEOUT_MS = 3000, matches Board 2 firmware; armed only once the ear has been heard
         let off = a.beat.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
         if off && !ui.get_banner_on() {
@@ -620,6 +662,9 @@ fn go(ui: &AppWindow, s: i32) {
     }
     if s == 3 {
         load_modes(true, None); // the presets column
+    }
+    if s == 4 && was != 4 {
+        rescan(ui);
     }
     tick(ui);
 }
@@ -690,6 +735,37 @@ fn save(ui: &AppWindow, del: Option<i32>) {
             .map(|v| format!("{ok}{}", v["name"].as_str().unwrap_or("")))
             .map_err(|e| format!("{} failed: {e}", if del.is_some() { "Delete" } else { "Save" }));
         post(Msg::Done(r));
+    });
+}
+
+// ---- Settings ----
+
+fn rescan(ui: &AppWindow) {
+    if ui.get_scanning() {
+        return;
+    }
+    ui.set_scanning(true);
+    std::thread::spawn(|| {
+        post(Msg::Net(wifi::status(), !wifi::has_profile()));
+        post(Msg::Nets(wifi::scan()));
+    });
+}
+
+/// join on this screen (nmcli), then hand the same credentials to Board 1 (bridge.py -> UART PROVISION)
+fn join(ui: &AppWindow, ssid: String, psk: String) {
+    ui.set_wifi_busy(true);
+    ui.set_wifi_status(format!("Connecting to {ssid}…").into());
+    std::thread::spawn(move || {
+        let r = match wifi::connect(&ssid, &psk) {
+            Err(e) => format!("Couldn't join {ssid}: {e}"),
+            Ok(()) => match bridge_call("POST", "/wifi", Some(serde_json::json!({ "ssid": ssid, "psk": psk }))) {
+                Ok(_) => format!("Joined {ssid}. The panel has it too."),
+                Err(e) => format!("Joined {ssid}, but the panel didn't take it ({e}). It gets it again when it restarts."),
+            },
+        };
+        eprintln!("wifi: {r}");
+        post(Msg::Joined(r));
+        post(Msg::Net(wifi::status(), !wifi::has_profile()));
     });
 }
 
@@ -803,9 +879,16 @@ fn apply(ui: &AppWindow, m: Msg) {
             if ui.get_page() >= pages {
                 set_page(ui, pages - 1);
             }
-            // idle -> mosaic, only on the stop transition / boot (a manual tap onto NOW isn't snapped back)
-            if ui.get_screen() == 0 && !playing && (was || first) {
-                ui.set_screen(1);
+            // back online: playing -> NOW, idle -> the mosaic (or the effect, with idle_effect on)
+            let back = ui.get_offline();
+            ui.set_offline(false);
+            let rest = if ui.get_idle_effect() { 0 } else { 1 };
+            if back && ui.get_screen() <= 1 {
+                eprintln!("online");
+                ui.set_screen(if playing { 0 } else { rest });
+            } else if ui.get_screen() == 0 && !playing && (was || first) {
+                // idle -> mosaic, only on the stop transition / boot (a manual tap onto NOW isn't snapped back)
+                ui.set_screen(rest);
             }
             APP.with(|a| {
                 let mut a = a.borrow_mut();
@@ -890,7 +973,29 @@ fn apply(ui: &AppWindow, m: Msg) {
             status(ui, r.unwrap_or_else(|e| e));
             load_modes(true, None); // the column follows the bridge's file, not our guess
         }
-        Msg::Beat => APP.with(|a| a.borrow_mut().beat = Some(Instant::now())),
+        Msg::Beat(w) => APP.with(|a| {
+            let mut a = a.borrow_mut();
+            a.beat = Some(Instant::now());
+            a.b1_wifi = w;
+        }),
+        Msg::Nets(r) => {
+            ui.set_scanning(false);
+            match r {
+                Ok(v) => ui.set_nets(ModelRc::new(VecModel::from(v.into_iter().map(|n| Net {
+                    ssid: n.ssid.into(), signal: n.signal, secure: n.secure, cur: n.cur, only5: n.only5,
+                }).collect::<Vec<_>>()))),
+                Err(e) => ui.set_wifi_status(format!("Scan failed: {e}").into()),
+            }
+        }
+        Msg::Net(s, no) => {
+            ui.set_pi_status(s.into());
+            ui.set_no_wifi(no);
+        }
+        Msg::Joined(s) => {
+            ui.set_wifi_busy(false);
+            ui.set_wifi_status(s.into());
+            rescan(ui);
+        }
     }
 }
 
@@ -909,11 +1014,17 @@ fn shot(ui: &AppWindow, path: &str) {
     }
 }
 
-/// NP_DO (compare.sh): the same actions its Chrome hook runs, comma-separated
+/// NP_DO (compare.sh): the same actions its Chrome hook runs, comma-separated; `wait:ms` delays the rest
 fn act(ui: &AppWindow, actions: &str) {
-    for a in actions.split(',') {
+    let mut parts = actions.split(',');
+    while let Some(a) = parts.next() {
         let p: Vec<&str> = a.split(':').collect();
         match p[..] {
+            ["wait", ms] => {
+                let (w, rest) = (ui.as_weak(), parts.collect::<Vec<_>>().join(","));
+                Timer::single_shot(Duration::from_millis(ms.parse().unwrap_or(0)), move || act(&w.unwrap(), &rest));
+                return;
+            }
             ["now"] => go(ui, 0),
             ["recently"] => go(ui, 1),
             ["builder"] => go(ui, 3),
@@ -927,7 +1038,12 @@ fn act(ui: &AppWindow, actions: &str) {
             ["album", id] => open_album(ui, id.into()),
             ["busy"] => ui.set_busy(true),
             ["recheck"] => recheck(ui),
+            ["fx", d] => ui.global::<Fx>().invoke_step(d.parse().unwrap_or(1)),
             ["toast", name, level] => show_toast(ui, Knob { name: name.into(), level: level.parse().unwrap_or(0) }, false),
+            ["settings"] => go(ui, 4),
+            ["net", i] => ui.invoke_pick_net(i.parse().unwrap_or(0)),
+            ["type", s] => ui.invoke_kb_type(s.into()),
+            ["join"] => ui.invoke_kb_join(),
             ["banner"] => APP.with(|a| a.borrow_mut().beat = Some(Instant::now() - Duration::from_secs(10))),
             _ => {}
         }
@@ -980,7 +1096,85 @@ fn main() {
     let page = Arc::new(AtomicUsize::new(0));
     let (wake_tx, wake_rx) = mpsc::channel();
     let bridge_agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(10))).build().into();
-    CTX.set(Ctx { api: api.clone(), bridge: cfg.bridge.clone(), bridge_agent, weak: ui.as_weak(), page: page.clone(), wake: wake_tx }).ok();
+    CTX.set(Ctx { api: api.clone(), bridge: cfg.bridge.clone(), bridge_agent, weak: ui.as_weak(), page: page.clone(), wake: wake_tx, settings: cfg.settings.clone() }).ok();
+    let s = load_settings(&cfg.settings);
+    ui.set_idle_effect(s["idle_effect"].as_bool().unwrap_or(false));
+    ui.global::<Fx>().set_variant(s["effect"].as_i64().unwrap_or(0).rem_euclid(3) as i32);
+    ui.global::<Fx>().on_step({
+        let ui = ui.as_weak();
+        move |d| {
+            let fx = ui.unwrap();
+            let fx = fx.global::<Fx>();
+            let n = (fx.get_variant() + d).rem_euclid(3);
+            fx.set_variant(n);
+            save_setting("effect", n.into());
+        }
+    });
+    std::thread::spawn(|| post(Msg::Net(wifi::status(), !wifi::has_profile())));
+    ui.on_settings({
+        let ui = ui.as_weak();
+        move || go(&ui.unwrap(), 4)
+    });
+    ui.on_rescan({
+        let ui = ui.as_weak();
+        move || rescan(&ui.unwrap())
+    });
+    ui.on_pick_net({
+        let ui = ui.as_weak();
+        move |i| {
+            let ui = ui.unwrap();
+            let Some(n) = ui.get_nets().row_data(i as usize) else { return };
+            if n.secure {
+                ui.set_kb_text("".into());
+                ui.set_kb_ssid(n.ssid);
+            } else {
+                join(&ui, n.ssid.into(), String::new());
+            }
+        }
+    });
+    ui.on_kb_type({
+        let ui = ui.as_weak();
+        move |k| {
+            let ui = ui.unwrap();
+            ui.set_kb_text(format!("{}{k}", ui.get_kb_text()).into());
+        }
+    });
+    ui.on_kb_back({
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.unwrap();
+            let mut s = ui.get_kb_text().to_string();
+            s.pop();
+            ui.set_kb_text(s.into());
+        }
+    });
+    ui.on_kb_join({
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.unwrap();
+            let (ssid, psk) = (ui.get_kb_ssid().to_string(), ui.get_kb_text().to_string());
+            ui.set_kb_ssid("".into());
+            ui.set_kb_text("".into());
+            join(&ui, ssid, psk);
+        }
+    });
+    ui.on_kb_cancel({
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.unwrap();
+            ui.set_kb_ssid("".into());
+            ui.set_kb_text("".into());
+        }
+    });
+    ui.on_idle_toggle({
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.unwrap();
+            let on = !ui.get_idle_effect();
+            ui.set_idle_effect(on);
+            save_setting("idle_effect", on.into());
+        }
+    });
 
     apply(&ui, Msg::Looks(load_library(&cfg.library, &cfg.catalog)));
     std::thread::spawn({
@@ -1051,10 +1245,7 @@ fn main() {
         move || ui.unwrap().set_have_np(true)
     });
 
-    let _fx = proto_effects::start(&ui, cfg.settings.clone()); // PROTOTYPE: NP_EFFECT=A|B|C
-    if _fx.is_some() {
-        ui.set_have_np(true);
-    }
+    let _fx = effects::start(&ui);
 
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(250), {
@@ -1092,10 +1283,11 @@ fn main() {
         let ui = ui.as_weak();
         if let Ok(actions) = std::env::var("NP_DO") {
             // compare.sh: run the actions once the app is up, snapshot to <dir>/do.png 1 s later, quit
+            let waits: u64 = actions.split(',').filter_map(|a| a.strip_prefix("wait:")?.parse::<u64>().ok()).sum();
             slint::Timer::single_shot(Duration::from_secs(6), move || {
                 let u = ui.unwrap();
                 act(&u, &actions);
-                slint::Timer::single_shot(Duration::from_secs(1), move || {
+                slint::Timer::single_shot(Duration::from_millis(1000 + waits), move || {
                     shot(&u, &format!("{dir}/do.png"));
                     slint::quit_event_loop().ok();
                 });
