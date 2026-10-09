@@ -301,7 +301,7 @@ enum Msg {
     Done(Result<String, String>), // a Builder save / delete: the status line to show
     Beat,                          // Board 1 heartbeat
     Nets(Result<Vec<wifi::Net>, String>),
-    Net(String, bool),             // this screen's link, no wifi profile
+    Net(String),                   // the link
     Joined(String),                // a Settings join finished: the status line
     Forgot,                        // the network was forgotten: offline until a poll gets through
 }
@@ -601,7 +601,7 @@ fn tick(ui: &AppWindow) {
         let off = ui.get_have_np() && (!ui.get_wifi_on() || a.forgot || a.at.elapsed() > Duration::from_secs(30));
         if off && !ui.get_offline() {
             eprintln!("offline");
-            std::thread::spawn(|| post(Msg::Net(wifi::status(), !wifi::has_profile()))); // "Offline" or "Set up WiFi"
+            std::thread::spawn(|| post(Msg::Net(wifi::status()))); 
             if ui.get_screen() <= 1 {
                 ui.set_screen(0);
             }
@@ -727,7 +727,7 @@ fn save(ui: &AppWindow, del: Option<i32>) {
 fn rescan(ui: &AppWindow) {
     if !ui.get_wifi_on() {
         ui.set_nets(ModelRc::default());
-        std::thread::spawn(|| post(Msg::Net(wifi::status(), !wifi::has_profile())));
+        std::thread::spawn(|| post(Msg::Net(wifi::status())));
         return;
     }
     if ui.get_scanning() {
@@ -735,7 +735,7 @@ fn rescan(ui: &AppWindow) {
     }
     ui.set_scanning(true);
     std::thread::spawn(|| {
-        post(Msg::Net(wifi::status(), !wifi::has_profile()));
+        post(Msg::Net(wifi::status()));
         post(Msg::Nets(wifi::scan()));
     });
 }
@@ -751,7 +751,7 @@ fn join(ui: &AppWindow, ssid: String, psk: String) {
         };
         eprintln!("wifi: {r}");
         post(Msg::Joined(r));
-        post(Msg::Net(wifi::status(), !wifi::has_profile()));
+        post(Msg::Net(wifi::status()));
     });
 }
 
@@ -990,10 +990,7 @@ fn apply(ui: &AppWindow, m: Msg) {
                 Err(e) => ui.set_wifi_status(format!("Scan failed: {e}").into()),
             }
         }
-        Msg::Net(s, no) => {
-            ui.set_pi_status(s.into());
-            ui.set_no_wifi(no);
-        }
+        Msg::Net(s) => ui.set_pi_status(s.into()),
         Msg::Forgot => APP.with(|a| a.borrow_mut().forgot = true),
         Msg::Joined(s) => {
             ui.set_wifi_busy(false);
@@ -1119,7 +1116,7 @@ fn main() {
             save_setting("effect", n.into());
         }
     });
-    std::thread::spawn(|| post(Msg::Net(wifi::status(), !wifi::has_profile())));
+    std::thread::spawn(|| post(Msg::Net(wifi::status())));
     ui.on_settings({
         let ui = ui.as_weak();
         move || go(&ui.unwrap(), 4)

@@ -106,11 +106,6 @@ pub fn set_radio(on: bool) -> Result<(), String> {
     nmcli(&["radio", "wifi", if on { "on" } else { "off" }]).map(|_| ())
 }
 
-/// NetworkManager has a wifi profile ("Set up WiFi" vs "Offline"); no nmcli counts as set up
-pub fn has_profile() -> bool {
-    nmcli(&["-t", "-f", "TYPE", "connection", "show"]).map_or(true, |s| s.lines().any(|l| l == "802-11-wireless"))
-}
-
 #[test]
 fn parse_merges_bands_and_escapes() {
     let n = parse("*:kiwi-home:70:WPA2:5180 MHz\n :kiwi-home:82:WPA2:2437 MHz\n :fast\\:5g:90:WPA2:5745 MHz\n ::40:WPA2:2412 MHz\n :cafe:30::2462 MHz\n");

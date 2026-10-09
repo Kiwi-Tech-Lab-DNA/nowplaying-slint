@@ -161,7 +161,7 @@ component Tab {
 
 component Tabs {
     in property <int> screen;
-    in property <string> net;       // "", "Offline" or "Set up WiFi": left of the power button, tappable -> Settings
+    in property <bool> online: true; // the link icon left of the power button, tappable -> Settings
     callback go(int);
     callback settings();
     callback power();
@@ -187,21 +187,18 @@ component Tabs {
         commands: "M12 2 L12 12 M18.36 6.64 A9 9 0 1 1 5.64 6.64";
     }
     Tap { x: pwr.x - 15px; y: pwr.y - 15px; width: 56px; height: 56px; tapped => { power(); } }
-    if net != "": Rectangle {
-        x: pwr.x - 14px - lbl.width - 12px;
-        width: lbl.width + 24px;
-        lbl := T {
-            x: 12px;
-            y: 30px - 6.5px;
-            text: net;
-            font-size: 13px;
-            height: 13px;
-            font-weight: 600;
-            letter-spacing: 0.04 * 13px;
-            color: #f3f4f661;
-        }
-        Tap { tapped => { settings(); } }
+    net := Icon {   // lucide wifi / wifi-off
+        x: pwr.x - 24px - 24px;
+        y: 30px - 12px;
+        width: 24px;
+        height: 24px;
+        sw: 1.8;
+        stroke: online ? #f3f4f680 : #e9b765;
+        commands: online
+            ? "M12 20h.01 M2 8.82a15 15 0 0 1 20 0 M5 12.86a10 10 0 0 1 14 0 M8.5 16.43a5 5 0 0 1 7 0"
+            : "M12 20h.01 M8.5 16.43a5 5 0 0 1 7 0 M5 12.86a10 10 0 0 1 5.17 -2.69 M19 12.86a10 10 0 0 0 -2.01 -1.52 M2 8.82a15 15 0 0 1 4.18 -2.64 M22 8.82a15 15 0 0 0 -11.29 -3.76 M2 2l20 20";
     }
+    Tap { x: net.x - 14px; y: net.y - 14px; width: 52px; height: 52px; tapped => { settings(); } }
 }
 
 // a rounded, clipped image with the kiosk's 1px inset outline
@@ -1376,7 +1373,6 @@ export component AppWindow inherits Window {
     in property <int> screen;     // 0 now, 1 recently, 2 album, 3 builder, 4 settings
     in property <bool> have-np;   // first /nowplaying landed (or the 10 s boot gate opened)
     in property <bool> offline;   // no good /nowplaying for 30 s (since launch, at boot)
-    in property <bool> no-wifi;   // NetworkManager has no wifi profile
     in-out property <bool> idle-effect; // settings.json: online-idle shows the effect, not Listening
     out property <bool> fx-shown: have-np && screen == 0 && (offline || (!playing && idle-effect));
     in property <bool> playing;
@@ -1540,7 +1536,7 @@ export component AppWindow inherits Window {
         x: 0;
         y: 0;
         screen: screen;
-        net: !offline ? "" : no-wifi ? "Set up WiFi" : "Offline";
+        online: !offline;
         go(s) => { go(s); }
         settings => { settings(); }
         power => { power(); }
