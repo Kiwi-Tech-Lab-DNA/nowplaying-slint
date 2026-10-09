@@ -1262,6 +1262,9 @@ component SettingsScreen {
     T { x: 22px; y: 74px; height: 12px; text: !wifi-on ? "WIFI · OFF" : scanning ? "WIFI · SCANNING…" : "WIFI"; font-size: 12px; font-weight: 600; letter-spacing: 0.16 * 12px; color: #f3f4f699; }
     Rectangle { x: 22px; y: 94px; width: 480px - 44px; height: 2px; border-radius: 1px; background: #ffffff0f; }
     Tap { x: 0; y: 60px; width: 480px; height: 40px; tapped => { rescan(); } }
+    if scanning: Spinner { x: 480px - 22px - 14px; y: 73px; size: 14px; period: 700ms; track: #ffffff26; }
+    // first scan (or after WiFi on): nothing to list yet
+    if scanning && nets.length == 0: Spinner { x: (480px - 40px) / 2; y: 100px + (380px - 40px) / 2 - 30px; size: 40px; bw: 3px; period: 1000ms; track: #ffffff1a; }
     Flickable {
         x: 0; y: 100px; width: 480px; height: 380px;
         content-height: 36px + nets.length * 46px;
