@@ -103,7 +103,18 @@ pub fn forget() -> Result<(), String> {
 
 /// NM keeps the radio state under /var/lib, which overlayroot wipes on boot: settings.json is the truth
 pub fn set_radio(on: bool) -> Result<(), String> {
-    nmcli(&["radio", "wifi", if on { "on" } else { "off" }]).map(|_| ())
+    nmcli(&["radio", "wifi", if on { "on" } else { "off" }])?;
+    // on: NM rejoins a saved network ~5 s later; wait for it so the status + list the caller shows aren't stale
+    let saved = || nmcli(&["-t", "-f", "TYPE", "connection", "show"]).is_ok_and(|s| s.lines().any(|l| l == "802-11-wireless"));
+    if on && saved() {
+        for _ in 0..20 {
+            if up().iter().any(|f| f[0] == "wifi") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    Ok(())
 }
 
 #[test]
