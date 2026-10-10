@@ -307,7 +307,7 @@ enum Msg {
     Knob(Knob),
     Scroll(i64),                   // mode-knob detents while the Builder holds the grab
     Done(Result<String, String>), // a Builder save / delete: the status line to show
-    Beat,                          // Board 1 heartbeat
+    Beat(Option<bool>),            // Board 1 heartbeat: is an /ingest POST in flight (None = old firmware)
     Nets(Result<Vec<wifi::Net>, String>),
     Net(String),                   // the link
     Joined(String),                // a Settings join finished: the status line
@@ -524,7 +524,7 @@ fn bridge_events(url: String) {
                         Some(d) => post(Msg::Scroll(d)), // grabbed: detents, not a level
                         None => { if let Ok(k) = serde_json::from_value(v) { post(Msg::Knob(k)); } }
                     },
-                    Some("heartbeat") => post(Msg::Beat),
+                    Some("heartbeat") => post(Msg::Beat(v["ingest"].as_bool())),
                     Some("audio") => effects::feed(&v),
                     _ => {}
                 }
@@ -541,6 +541,8 @@ struct App {
     album_id: Option<String>,
     album: Option<Album>,
     busy: bool,
+    recheck: Option<(Instant, u8, bool)>, // RE-CHECK spinner: tapped at, uploads left to finish (2 if one was mid-flight), any seen
+    ingest: bool,                   // Board 1's last heartbeat: an upload in flight
     modes: Vec<String>,
     modes_at: Option<Instant>,
     toast: Timer,
@@ -568,6 +570,8 @@ thread_local! {
         album_id: None,
         album: None,
         busy: false,
+        recheck: None,
+        ingest: false,
         // fallback until /modes answers (the kiosk's seed list)
         modes: ["Mountain", "Blade", "Bruce", "Bumble", "Moonman", "Snoopy", "Zilla", "Lyrics"].map(String::from).to_vec(),
         modes_at: None,
@@ -597,6 +601,7 @@ extern "C" fn on_usr1(_: libc::c_int) {
 
 // per-tick light update (kiosk tick(), every 250 ms): mic banner, progress
 fn tick(ui: &AppWindow) {
+    recheck_step(ui, None);
     if SHOT.swap(false, Ordering::Relaxed) {
         shot(ui, &format!("shots/{}.png", now_ms()));
     }
@@ -819,15 +824,38 @@ fn recheck(ui: &AppWindow) {
         return;
     }
     ui.set_busy(true);
+    // tapped mid-upload: that one finishes first, then Board 1 sends the RE-CHECK upload
+    APP.with(|a| { let mut a = a.borrow_mut(); a.recheck = Some((Instant::now(), if a.ingest { 2 } else { 1 }, a.ingest)); });
     let url = format!("{}/recheck", CTX.get().unwrap().bridge);
     std::thread::spawn(move || {
-        let _ = ureq::post(&url).send_empty(); // relay the tap to the ear; it re-ingests
+        // relay the tap to the ear; it re-ingests (bridge: 204, even when the port is closed)
+        match ureq::post(&url).send_empty() {
+            Ok(r) => eprintln!("recheck: bridge {}", r.status()),
+            Err(e) => eprintln!("recheck: {e}"),
+        }
     });
-    let ui = ui.as_weak();
-    Timer::single_shot(Duration::from_millis(1600), move || {
-        APP.with(|a| a.borrow_mut().busy = false);
-        ui.unwrap().set_busy(false);
+}
+
+/// The RE-CHECK spinner runs until Board 1's heartbeat says its upload is done (the cloud answered), then the
+/// poll is kicked for the result. Give up after 4 s if no upload ever showed (old firmware, WiFi down), or 20 s.
+fn recheck_step(ui: &AppWindow, ingest: Option<bool>) {
+    let done = APP.with(|a| {
+        let mut a = a.borrow_mut();
+        let was = a.ingest;
+        if let Some(i) = ingest { a.ingest = i; }
+        let Some((at, mut left, mut seen)) = a.recheck else { return false };
+        seen |= a.ingest;
+        if was && !a.ingest { left = left.saturating_sub(1); } // an upload finished: the cloud answered
+        let t = at.elapsed();
+        let finish = left == 0 || (!seen && t > Duration::from_secs(4)) || t > Duration::from_secs(20);
+        a.recheck = if finish { None } else { Some((at, left, seen)) };
+        if finish { a.busy = false; }
+        finish
     });
+    if done {
+        ui.set_busy(false);
+        let _ = CTX.get().unwrap().wake.send(());
+    }
 }
 
 /// STOP: the cloud folds this device to idle. Leave NOW at once (no waiting on the two cloud round trips);
@@ -1004,7 +1032,10 @@ fn apply(ui: &AppWindow, m: Msg) {
             status(ui, r.unwrap_or_else(|e| e));
             load_modes(true, None); // the column follows the bridge's file, not our guess
         }
-        Msg::Beat => APP.with(|a| a.borrow_mut().beat = Some(Instant::now())),
+        Msg::Beat(ingest) => {
+            APP.with(|a| a.borrow_mut().beat = Some(Instant::now()));
+            recheck_step(ui, ingest);
+        }
         Msg::Nets(r) => {
             ui.set_scanning(false);
             match r {
