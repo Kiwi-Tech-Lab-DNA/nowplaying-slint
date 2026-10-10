@@ -128,6 +128,14 @@ impl Api {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+    fn post(&self, path: &str) -> Result<(), String> {
+        self.agent
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_empty()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
     fn image(&self, url: &str) -> Result<DynamicImage, String> {
         // Cloudinary f_auto picks the format from Accept; keep it to formats we decode
         let bytes = self.agent.get(url).header("Accept", "image/jpeg,image/png,image/webp").call()
@@ -222,7 +230,7 @@ fn glow(cy: f32) -> RgbaImage {
 // element gets a "frost" image: the blurred region of a plate, a Rust composite of what that screen paints
 // under it (images and fills; text under 86-94 % opaque glass blurs to nothing and is left out).
 const BG: [u8; 4] = [10, 11, 14, 255];
-const PILL: (u32, u32, u32, u32, f32) = (300, 417, 200, 37, 14.0); // RE-CHECK pill (fits RE-CHECKING…), blur(14px)
+const PILL: (u32, u32, u32, u32, f32) = (220, 417, 360, 37, 14.0); // RE-CHECK + STOP pills (fits RE-CHECKING…), blur(14px)
 const TOAST: (u32, u32, u32, u32, f32) = (240, 351, 320, 99, 20.0); // knob toast (mode-sized), blur(20px)
 const BANNER: (u32, u32, u32, u32, f32) = (0, 0, 800, 42, 10.0); // mic-offline banner, blur(10px)
 
@@ -822,6 +830,17 @@ fn recheck(ui: &AppWindow) {
     });
 }
 
+/// STOP: the cloud folds this device to idle (the idle screen / effects take over on the next poll, kicked now)
+fn stop() {
+    std::thread::spawn(|| {
+        let c = CTX.get().unwrap();
+        match c.api.post("/stop") {
+            Ok(()) => { let _ = c.wake.send(()); }
+            Err(e) => eprintln!("stop: {e}"),
+        }
+    });
+}
+
 /// Refresh the presets (toast labels + the Builder column) from the bridge (throttled to 4 s unless forced);
 /// `ev` re-renders that toast if the names changed
 fn load_modes(force: bool, ev: Option<Knob>) {
@@ -1039,6 +1058,7 @@ fn act(ui: &AppWindow, actions: &str) {
             ["album", id] => open_album(ui, id.into()),
             ["busy"] => ui.set_busy(true),
             ["recheck"] => recheck(ui),
+            ["stop"] => stop(),
             ["fx", d] => ui.global::<Fx>().invoke_step(d.parse().unwrap_or(1)),
             ["toast", name, level] => show_toast(ui, Knob { name: name.into(), level: level.parse().unwrap_or(0) }, false),
             ["settings"] => go(ui, 4),
@@ -1278,6 +1298,7 @@ fn main() {
         let ui = ui.as_weak();
         move || recheck(&ui.unwrap())
     });
+    ui.on_stop(stop);
 
     std::thread::spawn(move || worker(api, cfg.poll_ms, page, wake_rx));
     std::thread::spawn(move || bridge_events(cfg.bridge));
