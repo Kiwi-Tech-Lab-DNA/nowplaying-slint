@@ -507,7 +507,10 @@ fn worker(api: Api, poll: u64, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>)
                 break;
             }
         }
-        let _ = wake.recv_timeout(next.saturating_duration_since(Instant::now()));
+        // a wake (RE-CHECK done, STOP) polls now; without resetting `next` it only re-ran the loop and slept again
+        if wake.recv_timeout(next.saturating_duration_since(Instant::now())).is_ok() {
+            next = Instant::now();
+        }
     }
 }
 
