@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the app on the Pi as its display and boot into it. Idempotent; run from the desktop after pi/build.sh:
 #   pi/provision.sh [host]          (default: viz)
-# Installs /usr/local/bin/nowplaying-slint + /etc/nowplaying/config.json (root, 0600: it holds the token),
+# Installs /usr/local/bin/nowplaying-slint + /etc/nowplaying/config.json (0600, owned by the ssh user = the bridge user: it holds the token),
 # installs and enables np-slint.service, keeps np-bridge and np-splash, and disables (doesn't remove) the
 # Chromium kiosk (np-kiosk, np-http).
 # Rollback to the kiosk, one line:
@@ -20,7 +20,7 @@ scp -q "$BIN" config.json "$H":/tmp/np-slint/
 ssh "$H" sudo sh -s <<'EOF'
 set -e
 install -D -m 755 /tmp/np-slint/nowplaying-slint /usr/local/bin/nowplaying-slint
-install -D -m 600 /tmp/np-slint/config.json /etc/nowplaying/config.json
+install -D -m 600 -o "${SUDO_USER:-root}" /tmp/np-slint/config.json /etc/nowplaying/config.json   # root (np-slint) + the bridge user (pushes it to Board 1)
 rm -rf /tmp/np-slint
 mkdir -p /var/lib/nowplaying-slint   # cwd: SIGUSR1 snapshots land in shots/ here
 # Root for DRM master + evdev (no seat, no compositor). Ordered after the splash only: systemd-user-sessions pulls in
