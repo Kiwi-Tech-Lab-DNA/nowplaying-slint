@@ -20,7 +20,9 @@ scp -q "$BIN" config.json "$H":/tmp/np-slint/
 ssh "$H" sudo sh -s <<'EOF'
 set -e
 install -D -m 755 /tmp/np-slint/nowplaying-slint /usr/local/bin/nowplaying-slint
-install -D -m 600 -o "${SUDO_USER:-root}" /tmp/np-slint/config.json /etc/nowplaying/config.json   # root (np-slint) + the bridge user (pushes it to Board 1)
+# never overwrite a live config: it holds the appliance's prod token, which exists nowhere else (2026-10-10 a re-provision
+# clobbered it with this repo's local-dev config). Only seeds a fresh Pi.
+[ -e /etc/nowplaying/config.json ] || install -D -m 600 -o "${SUDO_USER:-root}" /tmp/np-slint/config.json /etc/nowplaying/config.json   # root (np-slint) + the bridge user (pushes it to Board 1)
 rm -rf /tmp/np-slint
 mkdir -p /var/lib/nowplaying-slint   # cwd: SIGUSR1 snapshots land in shots/ here
 # Root for DRM master + evdev (no seat, no compositor). Ordered after the splash only: systemd-user-sessions pulls in

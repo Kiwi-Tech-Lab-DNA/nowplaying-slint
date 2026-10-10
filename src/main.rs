@@ -830,8 +830,13 @@ fn recheck(ui: &AppWindow) {
     });
 }
 
-/// STOP: the cloud folds this device to idle (the idle screen / effects take over on the next poll, kicked now)
-fn stop() {
+/// STOP: the cloud folds this device to idle. Leave NOW at once (no waiting on the two cloud round trips);
+/// the kicked poll confirms it, or brings the song back if the POST failed.
+fn stop(ui: &AppWindow) {
+    ui.set_playing(false);
+    if ui.get_screen() == 0 {
+        ui.set_screen(if ui.get_idle_effect() { 0 } else { 1 });
+    }
     std::thread::spawn(|| {
         let c = CTX.get().unwrap();
         match c.api.post("/stop") {
@@ -1058,7 +1063,7 @@ fn act(ui: &AppWindow, actions: &str) {
             ["album", id] => open_album(ui, id.into()),
             ["busy"] => ui.set_busy(true),
             ["recheck"] => recheck(ui),
-            ["stop"] => stop(),
+            ["stop"] => stop(ui),
             ["fx", d] => ui.global::<Fx>().invoke_step(d.parse().unwrap_or(1)),
             ["toast", name, level] => show_toast(ui, Knob { name: name.into(), level: level.parse().unwrap_or(0) }, false),
             ["settings"] => go(ui, 4),
@@ -1298,7 +1303,10 @@ fn main() {
         let ui = ui.as_weak();
         move || recheck(&ui.unwrap())
     });
-    ui.on_stop(stop);
+    ui.on_stop({
+        let ui = ui.as_weak();
+        move || stop(&ui.unwrap())
+    });
 
     std::thread::spawn(move || worker(api, cfg.poll_ms, page, wake_rx));
     std::thread::spawn(move || bridge_events(cfg.bridge));
