@@ -308,6 +308,7 @@ enum Msg {
     Scroll(i64),                   // mode-knob detents while the Builder holds the grab
     Done(Result<String, String>), // a Builder save / delete: the status line to show
     Beat(Option<bool>),            // Board 1 heartbeat: is an /ingest POST in flight (None = old firmware)
+    Live(i64),                     // Board 1 heartbeat: the live mode's preset slot (auto mode never repeats it)
     Nets(Result<Vec<wifi::Net>, String>),
     Net(String),                   // the link
     Joined(String),                // a Settings join finished: the status line
@@ -527,7 +528,10 @@ fn bridge_events(url: String) {
                         Some(d) => post(Msg::Scroll(d)), // grabbed: detents, not a level
                         None => { if let Ok(k) = serde_json::from_value(v) { post(Msg::Knob(k)); } }
                     },
-                    Some("heartbeat") => post(Msg::Beat(v["ingest"].as_bool())),
+                    Some("heartbeat") => {
+                        if let Some(slot) = v["preset"].as_i64() { post(Msg::Live(slot)); }
+                        post(Msg::Beat(v["ingest"].as_bool()))
+                    }
                     Some("audio") => effects::feed(&v),
                     _ => {}
                 }
@@ -548,7 +552,7 @@ struct App {
     ingest: bool,                   // Board 1's last heartbeat: an upload in flight
     modes: Vec<String>,
     modes_at: Option<Instant>,
-    mode: i64, // Board 1's mode index: the last knob level, or our own auto step
+    mode: i64, // Board 1's mode index: its heartbeat's live preset (else the last knob level / our own auto step)
     toast: Timer,
     beat: Option<Instant>,
     forgot: bool, // offline at once after Forget; the next good poll (Ethernet, another network) clears it
@@ -1060,6 +1064,10 @@ fn apply(ui: &AppWindow, m: Msg) {
             status(ui, r.unwrap_or_else(|e| e));
             load_modes(true, None); // the column follows the bridge's file, not our guess
         }
+        Msg::Live(slot) => APP.with(|a| {
+            let mut a = a.borrow_mut();
+            if let Some(i) = a.presets.iter().position(|(s, _)| *s == slot) { a.mode = i as i64; } // off-cycle (a Builder preview): keep the last
+        }),
         Msg::Beat(ingest) => {
             APP.with(|a| a.borrow_mut().beat = Some(Instant::now()));
             recheck_step(ui, ingest);
