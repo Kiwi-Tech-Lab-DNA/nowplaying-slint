@@ -940,8 +940,8 @@ fn rand() -> u32 {
 }
 
 /// auto mode: a random other look from the knob's cycle, applied like a knob detent (not in the Builder: it holds the
-/// grab). Song changes, the timer's end and the bar clock (bars.rs) all land here; `toast` shows the mode toast. True if it switched.
-fn auto_step(ui: &AppWindow, toast: bool) -> bool {
+/// grab). Song changes, the timer's end and the bar clock (bars.rs) all land here, silently (only knob turns toast). True if it switched.
+fn auto_step(ui: &AppWindow) -> bool {
     if ui.get_auto_mode() == 0 || ui.get_screen() == 3 {
         return false;
     }
@@ -950,18 +950,15 @@ fn auto_step(ui: &AppWindow, toast: bool) -> bool {
         let n = a.presets.len() as i64;
         (n > 1).then(|| {
             a.mode = (a.mode + 1 + rand() as i64 % (n - 1)).rem_euclid(n); // never the current one: skip ahead 1..n-1
-            (a.mode, a.presets[a.mode as usize].0)
+            a.presets[a.mode as usize].0
         })
     });
-    let Some((i, slot)) = step else { return false };
+    let Some(slot) = step else { return false };
     std::thread::spawn(move || {
         if let Err(e) = bridge_call("POST", "/preview", Some(serde_json::json!({ "seg": 0, "slot": slot, "fade": FADE_MS }))) {
             eprintln!("auto mode: {e}");
         }
     });
-    if toast {
-        show_toast(ui, Knob { name: "mode".into(), level: i }, true);
-    }
     true
 }
 
@@ -1019,7 +1016,7 @@ fn apply(ui: &AppWindow, m: Msg) {
                 ui.set_screen(rest);
             }
             if was && np.ended {
-                auto_step(ui, true); // the song's timer ran out (whichever of tick / the poll saw it first)
+                auto_step(ui); // the song's timer ran out (whichever of tick / the poll saw it first)
             }
             let new_song = APP.with(|a| {
                 let mut a = a.borrow_mut();
@@ -1029,7 +1026,7 @@ fn apply(ui: &AppWindow, m: Msg) {
                 a.forgot = false;
                 new_song
             });
-            if new_song && auto_step(ui, true) {
+            if new_song && auto_step(ui) {
                 bars::restart(); // count the bars from the song's own switch
             }
             album_rows(ui); // the playing track may have changed
@@ -1115,7 +1112,7 @@ fn apply(ui: &AppWindow, m: Msg) {
             status(ui, r.unwrap_or_else(|e| e));
             load_modes(true, None); // the column follows the bridge's file, not our guess
         }
-        Msg::Bars => { if ui.get_playing() && ui.get_auto_mode() == 2 { auto_step(ui, false); } } // silent: every few bars a toast is noise
+        Msg::Bars => { if ui.get_playing() && ui.get_auto_mode() == 2 { auto_step(ui); } }
         Msg::Live(slot) => APP.with(|a| {
             let mut a = a.borrow_mut();
             if let Some(i) = a.presets.iter().position(|(s, _)| *s == slot) { a.mode = i as i64; } // off-cycle (a Builder preview): keep the last
