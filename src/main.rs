@@ -920,6 +920,9 @@ fn load_modes(force: bool, ev: Option<Knob>) {
     }
 }
 
+/// auto mode's cross-fade on Board 1 (ms, max 2550): the outgoing frame blends into the new look
+const FADE_MS: u32 = 800;
+
 /// clock nanos as the RNG. ponytail: plenty for picking a look or a bar count; a real RNG if anything needs one
 fn rand() -> u32 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos())
@@ -941,7 +944,7 @@ fn auto_step(ui: &AppWindow, toast: bool) -> bool {
     });
     let Some((i, slot)) = step else { return false };
     std::thread::spawn(move || {
-        if let Err(e) = bridge_call("POST", "/preview", Some(serde_json::json!({ "seg": 0, "slot": slot }))) {
+        if let Err(e) = bridge_call("POST", "/preview", Some(serde_json::json!({ "seg": 0, "slot": slot, "fade": FADE_MS }))) {
             eprintln!("auto mode: {e}");
         }
     });
