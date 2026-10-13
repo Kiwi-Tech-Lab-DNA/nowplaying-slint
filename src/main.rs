@@ -51,6 +51,8 @@ fn settings() -> String {
 
 #[derive(Deserialize, Clone, Default)]
 struct Np {
+    #[serde(skip)]
+    ended: bool, // ours: idle because the song's timer ran out (over()), not because the cloud says so
     state: String,
     track_id: Option<String>,
     title: Option<String>,
@@ -440,7 +442,13 @@ fn worker(api: Api, poll: u64, page: Arc<AtomicUsize>, wake: mpsc::Receiver<()>)
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(poll);
             match api.get::<Np>("/nowplaying") {
-                Ok(d) => {
+                Ok(mut d) => {
+                    if over(&d, 1.0) {
+                        // the song ran out but the cloud still holds it (its throttle): idle. 1 s slack: a poll just after
+                        // tick() ended it locally mustn't flip it back for a moment (and auto-switch twice)
+                        d.state = "idle".into();
+                        d.ended = true;
+                    }
                     np = d;
                     post(Msg::Np(np.clone()));
                     if np.cover_url != cover_url && np.state == "playing" {
@@ -557,7 +565,6 @@ struct App {
     ingest: bool,                   // Board 1's last heartbeat: an upload in flight
     modes: Vec<String>,
     modes_at: Option<Instant>,
-    ended: Option<String>, // the track whose timer ran out and already got its auto-mode look
     mode: i64, // Board 1's mode index: its heartbeat's live preset (else the last knob level / our own auto step)
     toast: Timer,
     beat: Option<Instant>,
@@ -589,7 +596,6 @@ thread_local! {
         // fallback until /modes answers (the kiosk's seed list)
         modes: ["Mountain", "Blade", "Bruce", "Bumble", "Moonman", "Snoopy", "Zilla", "Lyrics"].map(String::from).to_vec(),
         modes_at: None,
-        ended: None,
         mode: 0,
         toast: Timer::default(),
         beat: None,
@@ -654,8 +660,7 @@ fn tick(ui: &AppWindow) {
         let np = &a.np;
         let mut e = np.position_s.unwrap_or(0.0) + a.at.elapsed().as_secs_f64(); // counts up even with no duration
         // the timer ran out but the cloud still says this song (its throttle holds it): auto mode's cue, once per track
-        let ended = (np.state == "playing" && np.duration_s.is_some_and(|d| d > 0.0 && e >= d) && a.ended != np.track_id)
-            .then(|| np.track_id.clone());
+        let ended = over(np, a.at.elapsed().as_secs_f64()).then(|| np.clone());
         if ui.get_screen() == 0 && np.state == "playing" {
             if let Some(d) = np.duration_s {
                 e = e.min(d);
@@ -665,11 +670,11 @@ fn tick(ui: &AppWindow) {
         }
         ended
     });
-    if let Some(track) = ended {
-        APP.with(|a| a.borrow_mut().ended = track);
-        if auto_step(ui, true) {
-            bars::restart();
-        }
+    if let Some(mut np) = ended {
+        // the timer ran out: idle (the stop transition, and auto mode's look); the next poll agrees (over())
+        np.state = "idle".into();
+        np.ended = true;
+        apply(ui, Msg::Np(np));
     }
 }
 
@@ -923,6 +928,12 @@ fn load_modes(force: bool, ev: Option<Knob>) {
 /// auto mode's cross-fade on Board 1 (ms, max 2550): the outgoing frame blends into the new look
 const FADE_MS: u32 = 800;
 
+/// a playing song whose timer has reached its length (`since`: seconds past the poll). The cloud caps position_s at
+/// the duration, so a held song reads exactly that; a replay is re-recognized at a fresh offset.
+fn over(np: &Np, since: f64) -> bool {
+    np.state == "playing" && np.duration_s.is_some_and(|d| d > 0.0 && np.position_s.unwrap_or(0.0) + since >= d)
+}
+
 /// clock nanos as the RNG. ponytail: plenty for picking a look or a bar count; a real RNG if anything needs one
 fn rand() -> u32 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos())
@@ -1006,6 +1017,9 @@ fn apply(ui: &AppWindow, m: Msg) {
             } else if ui.get_screen() == 0 && !playing && (was || first) {
                 // idle -> mosaic, only on the stop transition / boot (a manual tap onto NOW isn't snapped back)
                 ui.set_screen(rest);
+            }
+            if was && np.ended {
+                auto_step(ui, true); // the song's timer ran out (whichever of tick / the poll saw it first)
             }
             let new_song = APP.with(|a| {
                 let mut a = a.borrow_mut();
