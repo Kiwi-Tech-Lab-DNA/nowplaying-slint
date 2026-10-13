@@ -1220,6 +1220,22 @@ component Gear {
     Tap { tapped => { tap(); } }
 }
 
+// shuffle, left of the gear: on = a random Board 1 mode on every song change
+component AutoMode {
+    in property <bool> on;
+    callback tap();
+    x: 800px - 108px;
+    y: 480px - 60px;
+    width: 60px;
+    height: 60px;
+    Icon {
+        x: 18px; y: 18px; width: 24px; height: 24px; sw: 1.8;
+        stroke: on ? K.ac : #f3f4f661;
+        commands: "M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22 M18 2l4 4-4 4 M2 6h1.9c1.5 0 2.9.9 3.6 2.2 M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8 M18 14l4 4-4 4";
+    }
+    Tap { tapped => { tap(); } }
+}
+
 component Key inherits Rectangle {
     in property <string> label;
     in property <string> icon;      // drawn: Montserrat has no ⇧ / ⌫ and the Pi has no fallback font
@@ -1423,6 +1439,7 @@ export component AppWindow inherits Window {
     in property <bool> have-np;   // first /nowplaying landed (or the 10 s boot gate opened)
     in property <bool> offline;   // no good /nowplaying for 30 s (since launch, at boot)
     in-out property <bool> idle-effect; // settings.json: online-idle shows the effect, not Listening
+    in-out property <bool> auto-mode;   // settings.json: random Board 1 mode on each song change
     out property <bool> fx-shown: have-np && screen == 0 && (offline || (!playing && idle-effect));
     in property <bool> playing;
     in property <bool> standby;    // power button: Board 1 off + this screen black (not persisted)
@@ -1480,6 +1497,7 @@ export component AppWindow inherits Window {
     callback rescan();
     callback pick-net(int);
     callback idle-toggle();
+    callback auto-toggle();
     callback wifi-toggle();
     callback forget();
     callback kb-type(string);
@@ -1593,6 +1611,7 @@ export component AppWindow inherits Window {
         forget => { forget(); }
     }
     if have-np && screen == 0: Gear { tap => { settings(); } }
+    if have-np && screen == 0: AutoMode { on: auto-mode; tap => { auto-toggle(); } }
     if have-np && (screen != 2 || album-state == 0): Tabs {
         x: 0;
         y: 0;

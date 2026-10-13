@@ -548,6 +548,7 @@ struct App {
     ingest: bool,                   // Board 1's last heartbeat: an upload in flight
     modes: Vec<String>,
     modes_at: Option<Instant>,
+    mode: i64, // Board 1's mode index: the last knob level, or our own auto step
     toast: Timer,
     beat: Option<Instant>,
     forgot: bool, // offline at once after Forget; the next good poll (Ethernet, another network) clears it
@@ -578,6 +579,7 @@ thread_local! {
         // fallback until /modes answers (the kiosk's seed list)
         modes: ["Mountain", "Blade", "Bruce", "Bumble", "Moonman", "Snoopy", "Zilla", "Lyrics"].map(String::from).to_vec(),
         modes_at: None,
+        mode: 0,
         toast: Timer::default(),
         beat: None,
         forgot: false,
@@ -951,12 +953,30 @@ fn apply(ui: &AppWindow, m: Msg) {
                 // idle -> mosaic, only on the stop transition / boot (a manual tap onto NOW isn't snapped back)
                 ui.set_screen(rest);
             }
-            APP.with(|a| {
+            // auto mode: a random other look from the knob's cycle, applied like a knob detent (not in the Builder: it holds the grab)
+            let auto = ui.get_auto_mode() && ui.get_screen() != 3;
+            let step = APP.with(|a| {
                 let mut a = a.borrow_mut();
+                let new_song = !first && playing && np.track_id.is_some() && np.track_id != a.np.track_id;
                 a.np = np;
                 a.at = Instant::now();
                 a.forgot = false;
+                let n = a.presets.len() as i64;
+                (auto && new_song && n > 1).then(|| {
+                    // random, never the current one: skip ahead 1..n-1. ponytail: clock nanos as the RNG, plenty for picking a look
+                    let r = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as i64);
+                    a.mode = (a.mode + 1 + r % (n - 1)).rem_euclid(n);
+                    (a.mode, a.presets[a.mode as usize].0)
+                })
             });
+            if let Some((i, slot)) = step {
+                std::thread::spawn(move || {
+                    if let Err(e) = bridge_call("POST", "/preview", Some(serde_json::json!({ "seg": 0, "slot": slot }))) {
+                        eprintln!("auto mode: {e}");
+                    }
+                });
+                show_toast(ui, Knob { name: "mode".into(), level: i }, true);
+            }
             album_rows(ui); // the playing track may have changed
             tick(ui);
         }
@@ -1022,7 +1042,12 @@ fn apply(ui: &AppWindow, m: Msg) {
             ui.set_strip_sel(sel[1] as i32);
         }
         // in the Builder the mode knob scrolls (grabbed); a level event there means the grab didn't reach Board 1: no toast
-        Msg::Knob(k) => { if !(k.name == "mode" && ui.get_screen() == 3) { show_toast(ui, k, false) } }
+        Msg::Knob(k) => {
+            if !(k.name == "mode" && ui.get_screen() == 3) {
+                if k.name == "mode" { APP.with(|a| a.borrow_mut().mode = k.level); }
+                show_toast(ui, k, false)
+            }
+        }
         Msg::Scroll(d) => {
             if ui.get_screen() == 3 {
                 let seg = ui.get_seg().clamp(0, 1) as usize;
@@ -1159,6 +1184,7 @@ fn main() {
     CTX.set(Ctx { api: api.clone(), bridge: cfg.bridge.clone(), bridge_agent, weak: ui.as_weak(), page: page.clone(), wake: wake_tx, settings: cfg.settings.clone() }).ok();
     let s = load_settings(&cfg.settings);
     ui.set_idle_effect(s["idle_effect"].as_bool().unwrap_or(false));
+    ui.set_auto_mode(s["auto_mode"].as_bool().unwrap_or(false));
     let wifi_off = s["wifi_off"].as_bool().unwrap_or(false);
     ui.set_wifi_on(!wifi_off);
     if wifi_off {
@@ -1254,6 +1280,15 @@ fn main() {
                 post(Msg::Forgot); // after the link is gone, so a poll already in flight can't clear it
                 Ok(board1(bridge_call("POST", "/wifi", Some(serde_json::json!({ "ssid": "", "psk": "" }))), "Forgotten."))
             });
+        }
+    });
+    ui.on_auto_toggle({
+        let ui = ui.as_weak();
+        move || {
+            let ui = ui.unwrap();
+            let on = !ui.get_auto_mode();
+            ui.set_auto_mode(on);
+            save_setting("auto_mode", on.into());
         }
     });
     ui.on_idle_toggle({
