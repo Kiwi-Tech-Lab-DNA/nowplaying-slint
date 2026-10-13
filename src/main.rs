@@ -667,7 +667,7 @@ fn tick(ui: &AppWindow) {
     });
     if let Some(track) = ended {
         APP.with(|a| a.borrow_mut().ended = track);
-        if auto_step(ui) {
+        if auto_step(ui, true) {
             bars::restart();
         }
     }
@@ -926,8 +926,8 @@ fn rand() -> u32 {
 }
 
 /// auto mode: a random other look from the knob's cycle, applied like a knob detent (not in the Builder: it holds the
-/// grab). Song changes and the bar clock (bars.rs) both land here. True if it switched.
-fn auto_step(ui: &AppWindow) -> bool {
+/// grab). Song changes, the timer's end and the bar clock (bars.rs) all land here; `toast` shows the mode toast. True if it switched.
+fn auto_step(ui: &AppWindow, toast: bool) -> bool {
     if ui.get_auto_mode() == 0 || ui.get_screen() == 3 {
         return false;
     }
@@ -945,7 +945,9 @@ fn auto_step(ui: &AppWindow) -> bool {
             eprintln!("auto mode: {e}");
         }
     });
-    show_toast(ui, Knob { name: "mode".into(), level: i }, true);
+    if toast {
+        show_toast(ui, Knob { name: "mode".into(), level: i }, true);
+    }
     true
 }
 
@@ -1010,7 +1012,7 @@ fn apply(ui: &AppWindow, m: Msg) {
                 a.forgot = false;
                 new_song
             });
-            if new_song && auto_step(ui) {
+            if new_song && auto_step(ui, true) {
                 bars::restart(); // count the bars from the song's own switch
             }
             album_rows(ui); // the playing track may have changed
@@ -1096,7 +1098,7 @@ fn apply(ui: &AppWindow, m: Msg) {
             status(ui, r.unwrap_or_else(|e| e));
             load_modes(true, None); // the column follows the bridge's file, not our guess
         }
-        Msg::Bars => { if ui.get_playing() && ui.get_auto_mode() == 2 { auto_step(ui); } }
+        Msg::Bars => { if ui.get_playing() && ui.get_auto_mode() == 2 { auto_step(ui, false); } } // silent: every few bars a toast is noise
         Msg::Live(slot) => APP.with(|a| {
             let mut a = a.borrow_mut();
             if let Some(i) = a.presets.iter().position(|(s, _)| *s == slot) { a.mode = i as i64; } // off-cycle (a Builder preview): keep the last
