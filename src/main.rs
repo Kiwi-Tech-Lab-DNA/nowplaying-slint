@@ -557,6 +557,7 @@ struct App {
     ingest: bool,                   // Board 1's last heartbeat: an upload in flight
     modes: Vec<String>,
     modes_at: Option<Instant>,
+    ended: Option<String>, // the track whose timer ran out and already got its auto-mode look
     mode: i64, // Board 1's mode index: its heartbeat's live preset (else the last knob level / our own auto step)
     toast: Timer,
     beat: Option<Instant>,
@@ -588,6 +589,7 @@ thread_local! {
         // fallback until /modes answers (the kiosk's seed list)
         modes: ["Mountain", "Blade", "Bruce", "Bumble", "Moonman", "Snoopy", "Zilla", "Lyrics"].map(String::from).to_vec(),
         modes_at: None,
+        ended: None,
         mode: 0,
         toast: Timer::default(),
         beat: None,
@@ -619,7 +621,7 @@ fn tick(ui: &AppWindow) {
     if SHOT.swap(false, Ordering::Relaxed) {
         shot(ui, &format!("shots/{}.png", now_ms()));
     }
-    APP.with(|a| {
+    let ended = APP.with(|a| {
         let a = a.borrow();
         // offline: 30 s since the last good poll (`at` starts at launch, so a boot gets the same 30 s for WiFi to
         // join: it lands ~10 s after the boot gate). Going offline shows the effect (NOW / RECENTLY -> screen 0);
@@ -650,16 +652,25 @@ fn tick(ui: &AppWindow) {
         ui.set_toast_frost(a.frosts[k].0.clone());
         ui.set_banner_frost(a.frosts[k].1.clone());
         let np = &a.np;
-        if ui.get_screen() != 0 || np.state != "playing" {
-            return;
-        }
         let mut e = np.position_s.unwrap_or(0.0) + a.at.elapsed().as_secs_f64(); // counts up even with no duration
-        if let Some(d) = np.duration_s {
-            e = e.min(d);
-            ui.set_pct(if d > 0.0 { (e / d).min(1.0) as f32 } else { 0.0 });
+        // the timer ran out but the cloud still says this song (its throttle holds it): auto mode's cue, once per track
+        let ended = (np.state == "playing" && np.duration_s.is_some_and(|d| d > 0.0 && e >= d) && a.ended != np.track_id)
+            .then(|| np.track_id.clone());
+        if ui.get_screen() == 0 && np.state == "playing" {
+            if let Some(d) = np.duration_s {
+                e = e.min(d);
+                ui.set_pct(if d > 0.0 { (e / d).min(1.0) as f32 } else { 0.0 });
+            }
+            ui.set_elapsed(fmt(e).into());
         }
-        ui.set_elapsed(fmt(e).into());
+        ended
     });
+    if let Some(track) = ended {
+        APP.with(|a| a.borrow_mut().ended = track);
+        if auto_step(ui) {
+            bars::restart();
+        }
+    }
 }
 
 fn go(ui: &AppWindow, s: i32) {
@@ -917,7 +928,7 @@ fn rand() -> u32 {
 /// auto mode: a random other look from the knob's cycle, applied like a knob detent (not in the Builder: it holds the
 /// grab). Song changes and the bar clock (bars.rs) both land here. True if it switched.
 fn auto_step(ui: &AppWindow) -> bool {
-    if !ui.get_auto_mode() || ui.get_screen() == 3 {
+    if ui.get_auto_mode() == 0 || ui.get_screen() == 3 {
         return false;
     }
     let step = APP.with(|a| {
@@ -1085,7 +1096,7 @@ fn apply(ui: &AppWindow, m: Msg) {
             status(ui, r.unwrap_or_else(|e| e));
             load_modes(true, None); // the column follows the bridge's file, not our guess
         }
-        Msg::Bars => { if ui.get_playing() { auto_step(ui); } }
+        Msg::Bars => { if ui.get_playing() && ui.get_auto_mode() == 2 { auto_step(ui); } }
         Msg::Live(slot) => APP.with(|a| {
             let mut a = a.borrow_mut();
             if let Some(i) = a.presets.iter().position(|(s, _)| *s == slot) { a.mode = i as i64; } // off-cycle (a Builder preview): keep the last
@@ -1214,7 +1225,8 @@ fn main() {
     CTX.set(Ctx { api: api.clone(), bridge: cfg.bridge.clone(), bridge_agent, weak: ui.as_weak(), page: page.clone(), wake: wake_tx, settings: cfg.settings.clone() }).ok();
     let s = load_settings(&cfg.settings);
     ui.set_idle_effect(s["idle_effect"].as_bool().unwrap_or(false));
-    ui.set_auto_mode(s["auto_mode"].as_bool().unwrap_or(false));
+    // 0 off, 1 per song, 2 + bars; the old bool `true` was song + bars
+    ui.set_auto_mode(s["auto_mode"].as_i64().unwrap_or(if s["auto_mode"].as_bool() == Some(true) { 2 } else { 0 }).clamp(0, 2) as i32);
     let wifi_off = s["wifi_off"].as_bool().unwrap_or(false);
     ui.set_wifi_on(!wifi_off);
     if wifi_off {
@@ -1316,9 +1328,9 @@ fn main() {
         let ui = ui.as_weak();
         move || {
             let ui = ui.unwrap();
-            let on = !ui.get_auto_mode();
-            ui.set_auto_mode(on);
-            save_setting("auto_mode", on.into());
+            let m = (ui.get_auto_mode() + 1) % 3; // off -> song -> beats -> off
+            ui.set_auto_mode(m);
+            save_setting("auto_mode", m.into());
         }
     });
     ui.on_idle_toggle({
