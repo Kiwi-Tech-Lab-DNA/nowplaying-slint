@@ -1220,7 +1220,7 @@ component Gear {
     Tap { tapped => { tap(); } }
 }
 
-// shuffle, left of the gear: on = a random Board 1 mode on every song change
+// shuffle, left of the gear: on = a random Board 1 mode on every song change and every 4-16 bars (bars.rs)
 component AutoMode {
     in property <bool> on;
     callback tap();
@@ -1439,7 +1439,7 @@ export component AppWindow inherits Window {
     in property <bool> have-np;   // first /nowplaying landed (or the 10 s boot gate opened)
     in property <bool> offline;   // no good /nowplaying for 30 s (since launch, at boot)
     in-out property <bool> idle-effect; // settings.json: online-idle shows the effect, not Listening
-    in-out property <bool> auto-mode;   // settings.json: random Board 1 mode on each song change
+    in-out property <bool> auto-mode;   // settings.json: random Board 1 mode on each song change + every 4-16 bars
     out property <bool> fx-shown: have-np && screen == 0 && (offline || (!playing && idle-effect));
     in property <bool> playing;
     in property <bool> standby;    // power button: Board 1 off + this screen black (not persisted)

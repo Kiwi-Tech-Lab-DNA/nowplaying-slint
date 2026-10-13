@@ -12,6 +12,7 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 slint::include_modules!();
+mod bars;
 mod effects;
 mod wifi;
 
@@ -309,6 +310,7 @@ enum Msg {
     Done(Result<String, String>), // a Builder save / delete: the status line to show
     Beat(Option<bool>),            // Board 1 heartbeat: is an /ingest POST in flight (None = old firmware)
     Live(i64),                     // Board 1 heartbeat: the live mode's preset slot (auto mode never repeats it)
+    Bars,                          // auto mode's bar clock ran out (bars.rs): a new look, on the beat
     Nets(Result<Vec<wifi::Net>, String>),
     Net(String),                   // the link
     Joined(String),                // a Settings join finished: the status line
@@ -532,7 +534,10 @@ fn bridge_events(url: String) {
                         if let Some(slot) = v["preset"].as_i64() { post(Msg::Live(slot)); }
                         post(Msg::Beat(v["ingest"].as_bool()))
                     }
-                    Some("audio") => effects::feed(&v),
+                    Some("audio") => {
+                        effects::feed(&v);
+                        if bars::feed(&v) { post(Msg::Bars); }
+                    }
                     _ => {}
                 }
             }
@@ -904,6 +909,35 @@ fn load_modes(force: bool, ev: Option<Knob>) {
     }
 }
 
+/// clock nanos as the RNG. ponytail: plenty for picking a look or a bar count; a real RNG if anything needs one
+fn rand() -> u32 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos())
+}
+
+/// auto mode: a random other look from the knob's cycle, applied like a knob detent (not in the Builder: it holds the
+/// grab). Song changes and the bar clock (bars.rs) both land here. True if it switched.
+fn auto_step(ui: &AppWindow) -> bool {
+    if !ui.get_auto_mode() || ui.get_screen() == 3 {
+        return false;
+    }
+    let step = APP.with(|a| {
+        let mut a = a.borrow_mut();
+        let n = a.presets.len() as i64;
+        (n > 1).then(|| {
+            a.mode = (a.mode + 1 + rand() as i64 % (n - 1)).rem_euclid(n); // never the current one: skip ahead 1..n-1
+            (a.mode, a.presets[a.mode as usize].0)
+        })
+    });
+    let Some((i, slot)) = step else { return false };
+    std::thread::spawn(move || {
+        if let Err(e) = bridge_call("POST", "/preview", Some(serde_json::json!({ "seg": 0, "slot": slot }))) {
+            eprintln!("auto mode: {e}");
+        }
+    });
+    show_toast(ui, Knob { name: "mode".into(), level: i }, true);
+    true
+}
+
 fn show_toast(ui: &AppWindow, ev: Knob, fresh: bool) {
     let kind = match ev.name.as_str() { "bright" => 0, "gain" => 1, _ => 2 };
     let pct = (ev.level.clamp(0, 255) as f64 / 255.0 * 100.0).round();
@@ -957,29 +991,16 @@ fn apply(ui: &AppWindow, m: Msg) {
                 // idle -> mosaic, only on the stop transition / boot (a manual tap onto NOW isn't snapped back)
                 ui.set_screen(rest);
             }
-            // auto mode: a random other look from the knob's cycle, applied like a knob detent (not in the Builder: it holds the grab)
-            let auto = ui.get_auto_mode() && ui.get_screen() != 3;
-            let step = APP.with(|a| {
+            let new_song = APP.with(|a| {
                 let mut a = a.borrow_mut();
                 let new_song = !first && playing && np.track_id.is_some() && np.track_id != a.np.track_id;
                 a.np = np;
                 a.at = Instant::now();
                 a.forgot = false;
-                let n = a.presets.len() as i64;
-                (auto && new_song && n > 1).then(|| {
-                    // random, never the current one: skip ahead 1..n-1. ponytail: clock nanos as the RNG, plenty for picking a look
-                    let r = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as i64);
-                    a.mode = (a.mode + 1 + r % (n - 1)).rem_euclid(n);
-                    (a.mode, a.presets[a.mode as usize].0)
-                })
+                new_song
             });
-            if let Some((i, slot)) = step {
-                std::thread::spawn(move || {
-                    if let Err(e) = bridge_call("POST", "/preview", Some(serde_json::json!({ "seg": 0, "slot": slot }))) {
-                        eprintln!("auto mode: {e}");
-                    }
-                });
-                show_toast(ui, Knob { name: "mode".into(), level: i }, true);
+            if new_song && auto_step(ui) {
+                bars::restart(); // count the bars from the song's own switch
             }
             album_rows(ui); // the playing track may have changed
             tick(ui);
@@ -1064,6 +1085,7 @@ fn apply(ui: &AppWindow, m: Msg) {
             status(ui, r.unwrap_or_else(|e| e));
             load_modes(true, None); // the column follows the bridge's file, not our guess
         }
+        Msg::Bars => { if ui.get_playing() { auto_step(ui); } }
         Msg::Live(slot) => APP.with(|a| {
             let mut a = a.borrow_mut();
             if let Some(i) = a.presets.iter().position(|(s, _)| *s == slot) { a.mode = i as i64; } // off-cycle (a Builder preview): keep the last
