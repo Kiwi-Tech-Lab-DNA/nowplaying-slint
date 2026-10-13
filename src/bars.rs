@@ -7,13 +7,15 @@ use std::time::Instant;
 
 const WIN: usize = 200; // onset frames kept: 8 s at 25 Hz
 const BARS: [f32; 4] = [4.0, 8.0, 12.0, 16.0];
+const MAX_S: f32 = 24.0; // longest gap between switches: only the bar counts that fit at this tempo
+const WAIT: f32 = 1.25; // beats to wait for a strong onset once the count runs out
 
 pub struct Bars {
     flux: VecDeque<(f64, f32)>, // (seconds, onset strength: rise in total energy)
     prev: f32,
     bpm: Option<f32>,
     since_est: usize,
-    beats_left: f32,
+    beats_left: Option<f32>, // None: pick a bar count once the tempo is known
     last: Option<f64>,
 }
 
@@ -31,20 +33,23 @@ pub fn feed(v: &serde_json::Value) -> bool {
 /// a song-change switch just happened: count the bars from here
 pub fn restart() {
     if let Some(b) = BARS_CLOCK.lock().unwrap().as_mut() {
-        b.beats_left = b.pick();
+        b.beats_left = None;
     }
 }
 
 impl Bars {
     fn new() -> Self {
-        let mut b = Bars { flux: VecDeque::new(), prev: 0.0, bpm: None, since_est: 0, beats_left: 0.0, last: None };
-        b.beats_left = b.pick();
-        b
+        Bars { flux: VecDeque::new(), prev: 0.0, bpm: None, since_est: 0, beats_left: None, last: None }
     }
+}
 
-    fn pick(&self) -> f32 {
-        4.0 * BARS[crate::rand() as usize % BARS.len()]
-    }
+/// beats until the next switch: a random bar count whose gap (+ the onset wait) fits MAX_S at `bpm`; 4 bars at worst
+fn pick(bpm: f32) -> f32 {
+    let fits: Vec<f32> = BARS.into_iter().filter(|n| (4.0 * n + WAIT) * 60.0 / bpm <= MAX_S).collect();
+    4.0 * fits.get(crate::rand() as usize % fits.len().max(1)).copied().unwrap_or(BARS[0])
+}
+
+impl Bars {
 
     fn step(&mut self, t: f64, e: f32) -> bool {
         let f = (e - self.prev).max(0.0);
@@ -61,15 +66,16 @@ impl Bars {
             self.bpm = estimate(&self.flux);
         }
         let Some(bpm) = self.bpm else { return false };
-        self.beats_left -= dt * bpm / 60.0;
-        if self.beats_left > 0.0 {
+        let left = self.beats_left.get_or_insert_with(|| pick(bpm));
+        *left -= dt * bpm / 60.0;
+        if *left > 0.0 {
             return false;
         }
-        // due: wait for a strong onset (top of the window) — the next beat is up to one beat away — or give up after 1.25
+        // due: wait for a strong onset (top of the window) — the next beat is up to one beat away — or give up after WAIT
         let mean = self.flux.iter().map(|x| x.1).sum::<f32>() / self.flux.len() as f32;
         let sd = (self.flux.iter().map(|x| (x.1 - mean).powi(2)).sum::<f32>() / self.flux.len() as f32).sqrt();
-        if f > mean + 1.5 * sd || self.beats_left < -1.25 {
-            self.beats_left = self.pick();
+        if f > mean + 1.5 * sd || *left < -WAIT {
+            self.beats_left = None;
             return true;
         }
         false
@@ -131,9 +137,20 @@ mod tests {
             for w in fired.windows(2) {
                 let bars = (w[1] - w[0]) / bar;
                 assert!(BARS.iter().any(|&n| (bars - n as f64).abs() < 0.5), "{bpm}: gap of {bars:.2} bars");
+                assert!(w[1] - w[0] <= MAX_S as f64 + 0.05, "{bpm}: gap of {:.1} s", w[1] - w[0]);
             }
             assert!(fired.len() >= 2, "{bpm}: only {} switches", fired.len());
         }
+    }
+
+    #[test]
+    fn max_bars_per_tempo() {
+        let longest = |bpm: f32| (0..200).map(|_| pick(bpm)).fold(0.0, f32::max) / 4.0;
+        assert_eq!(longest(79.0), 4.0); // 8 bars = 24.3 s
+        assert_eq!(longest(105.0), 8.0);
+        assert_eq!(longest(150.0), 12.0);
+        assert_eq!(longest(175.0), 16.0);
+        assert_eq!(longest(30.0), 4.0); // nothing fits: 4 bars anyway
     }
 
     #[test]
