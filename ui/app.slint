@@ -1224,6 +1224,7 @@ component Gear {
 // timer runs out) -> BEATS (also every 4-16 bars, bars.rs) -> off
 component AutoMode {
     in property <int> mode;
+    in property <duration> beat-t0: -1s; // the last tick (bars.rs): the tempo dot flashes and fades over 250 ms
     callback tap();
     x: 800px - 108px;
     y: 480px - 60px;
@@ -1233,6 +1234,10 @@ component AutoMode {
         x: 18px; y: 18px; width: 24px; height: 24px; sw: 1.8;
         stroke: mode > 0 ? K.ac : #f3f4f661;
         commands: "M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22 M18 2l4 4-4 4 M2 6h1.9c1.5 0 2.9.9 3.6 2.2 M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8 M18 14l4 4-4 4";
+    }
+    if mode == 2: Rectangle {
+        x: 9px; y: 27px; width: 6px; height: 6px; border-radius: 3px; background: K.ac;
+        opacity: 0.25 + 0.75 * Math.max(0, 1 - (animation-tick() - beat-t0) / 250ms);
     }
     if mode > 0: T { y: 45px; width: parent.width; height: 10px; text: mode == 1 ? "SONG" : "BEATS"; font-size: 9px; font-weight: 600; color: K.ac; horizontal-alignment: center; }
     Tap { tapped => { tap(); } }
@@ -1522,6 +1527,8 @@ export component AppWindow inherits Window {
     property <duration> banner-t0;
     public function toast-restart() { toast-t0 = animation-tick(); }
     public function banner-restart() { banner-t0 = animation-tick(); }
+    property <duration> beat-t0: -1s;
+    public function beat-restart() { beat-t0 = animation-tick(); }
 
     if !have-np: BootScreen { }
     if have-np && screen == 0 && playing && !fx-shown: NowScreen {
@@ -1613,7 +1620,7 @@ export component AppWindow inherits Window {
         forget => { forget(); }
     }
     if have-np && screen == 0: Gear { tap => { settings(); } }
-    if have-np && screen == 0: AutoMode { mode: auto-mode; tap => { auto-toggle(); } }
+    if have-np && screen == 0: AutoMode { mode: auto-mode; beat-t0: beat-t0; tap => { auto-toggle(); } }
     if have-np && (screen != 2 || album-state == 0): Tabs {
         x: 0;
         y: 0;
