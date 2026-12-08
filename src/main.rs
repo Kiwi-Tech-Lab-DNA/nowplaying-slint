@@ -313,6 +313,7 @@ enum Msg {
     Beat(Option<bool>),            // Board 1 heartbeat: is an /ingest POST in flight (None = old firmware)
     Live(i64),                     // Board 1 heartbeat: the live mode's preset slot (auto mode never repeats it)
     Bars,                          // auto mode's bar clock ran out (bars.rs): a new look, on the beat
+    Tick,                          // bars.rs: a beat (BEATS mode's tempo dot)
     Nets(Result<Vec<wifi::Net>, String>),
     Net(String),                   // the link
     Joined(String),                // a Settings join finished: the status line
@@ -396,6 +397,9 @@ fn load_library(library: &str, catalog: &str) -> [Vec<Look>; 2] {
             .filter_map(|(slot, e)| Some(Look { slot: slot.parse().ok()?, name: e["n"].as_str()?.into(), audio: e["audio"].as_bool().unwrap_or(false) }))
             .collect();
         rows.sort_by(|a, b| b.audio.cmp(&a.audio).then_with(|| a.name.as_str().cmp(b.name.as_str())));
+        if k == "strip" {
+            rows.insert(0, Look { slot: 0, name: "Match panel".into(), audio: false }); // strip 0: Board 1 copies the panel's look
+        }
         rows
     })
 }
@@ -544,7 +548,9 @@ fn bridge_events(url: String) {
                     }
                     Some("audio") => {
                         effects::feed(&v);
-                        if bars::feed(&v) { post(Msg::Bars); }
+                        let (switch, tick) = bars::feed(&v);
+                        if switch { post(Msg::Bars); }
+                        if tick { post(Msg::Tick); }
                     }
                     _ => {}
                 }
@@ -709,15 +715,22 @@ fn pick(ui: &AppWindow, seg: usize, i: i64) {
         let i = i.clamp(0, n as i64 - 1) as usize;
         a.sel[seg] = i;
         a.pending[seg] = Some(a.looks[seg][i].slot as i64);
+        if seg == 0 && a.looks[1].get(a.sel[1]).is_some_and(|l| l.slot == 0) {
+            a.pending[1] = Some(0); // "Match panel" follows the new panel look
+        }
         Some(i)
     });
     let Some(i) = i else { return };
     if seg == 0 { ui.set_panel_sel(i as i32) } else { ui.set_strip_sel(i as i32) }
     APP.with(|a| {
         a.borrow().preview.start(TimerMode::SingleShot, Duration::from_millis(150), || {
-            let pend = APP.with(|a| std::mem::take(&mut a.borrow_mut().pending));
+            let (pend, panel) = APP.with(|a| {
+                let mut a = a.borrow_mut();
+                (std::mem::take(&mut a.pending), a.looks[0].get(a.sel[0]).map(|l| l.slot as i64))
+            });
             std::thread::spawn(move || {
                 for (seg, slot) in pend.into_iter().enumerate() {
+                    let slot = if slot == Some(0) { panel } else { slot }; // "Match panel": the panel's slot, on seg 1
                     if let Some(slot) = slot && let Err(e) = bridge_call("POST", "/preview", Some(serde_json::json!({ "seg": seg, "slot": slot }))) {
                         eprintln!("preview: {e}");
                     }
@@ -868,22 +881,27 @@ fn recheck(ui: &AppWindow) {
 
 /// The RE-CHECK spinner runs until Board 1's heartbeat says its upload is done (the cloud answered), then the
 /// poll is kicked for the result. Give up after 4 s if no upload ever showed (old firmware, WiFi down), or 20 s.
+/// Board 1's own uploads (cadence, onset) spin it too: any upload in flight is a re-check.
 fn recheck_step(ui: &AppWindow, ingest: Option<bool>) {
-    let done = APP.with(|a| {
+    let (busy, done) = APP.with(|a| {
         let mut a = a.borrow_mut();
         let was = a.ingest;
         if let Some(i) = ingest { a.ingest = i; }
-        let Some((at, mut left, mut seen)) = a.recheck else { return false };
-        seen |= a.ingest;
-        if was && !a.ingest { left = left.saturating_sub(1); } // an upload finished: the cloud answered
-        let t = at.elapsed();
-        let finish = left == 0 || (!seen && t > Duration::from_secs(4)) || t > Duration::from_secs(20);
-        a.recheck = if finish { None } else { Some((at, left, seen)) };
-        if finish { a.busy = false; }
-        finish
+        let ended = was && !a.ingest; // an upload finished: the cloud answered
+        let mut done = ended;
+        if let Some((at, mut left, mut seen)) = a.recheck {
+            seen |= a.ingest;
+            if ended { left = left.saturating_sub(1); }
+            let t = at.elapsed();
+            let finish = left == 0 || (!seen && t > Duration::from_secs(4)) || t > Duration::from_secs(20);
+            a.recheck = if finish { None } else { Some((at, left, seen)) };
+            if finish { a.busy = false; }
+            done |= finish;
+        }
+        (a.busy || a.ingest, done)
     });
+    if ui.get_busy() != busy { ui.set_busy(busy); }
     if done {
-        ui.set_busy(false);
         let _ = CTX.get().unwrap().wake.send(());
     }
 }
@@ -917,9 +935,13 @@ fn load_modes(force: bool, ev: Option<Knob>) {
     });
     if go {
         std::thread::spawn(move || {
-            match bridge_call("GET", "/presets", None).and_then(|v| serde_json::from_value::<Presets>(v).map_err(|e| e.to_string())) {
-                Ok(p) => post(Msg::Presets(p.cycle.iter().filter_map(|s| p.presets.get(&s.to_string()).map(|i| (*s, i.clone()))).collect(), ev)),
-                Err(e) => eprintln!("presets: {e}"), // keep the last-known names
+            // retry: at boot the bridge comes up after us, and an empty list leaves auto mode silently dead
+            for tries in 1.. {
+                match bridge_call("GET", "/presets", None).and_then(|v| serde_json::from_value::<Presets>(v).map_err(|e| e.to_string())) {
+                    Ok(p) => return post(Msg::Presets(p.cycle.iter().filter_map(|s| p.presets.get(&s.to_string()).map(|i| (*s, i.clone()))).collect(), ev)),
+                    Err(e) if tries >= 30 => return eprintln!("presets: {e}"), // ~1 min: keep the last-known names
+                    Err(_) => std::thread::sleep(Duration::from_secs(2)),
+                }
             }
         });
     }
@@ -1113,6 +1135,7 @@ fn apply(ui: &AppWindow, m: Msg) {
             load_modes(true, None); // the column follows the bridge's file, not our guess
         }
         Msg::Bars => { if ui.get_playing() && ui.get_auto_mode() == 2 { auto_step(ui); } }
+        Msg::Tick => { if ui.get_auto_mode() == 2 { ui.invoke_beat_restart(); } }
         Msg::Live(slot) => APP.with(|a| {
             let mut a = a.borrow_mut();
             if let Some(i) = a.presets.iter().position(|(s, _)| *s == slot) { a.mode = i as i64; } // off-cycle (a Builder preview): keep the last
@@ -1177,7 +1200,7 @@ fn act(ui: &AppWindow, actions: &str) {
             ["save"] => save(ui, None),
             ["page", n] => set_page(ui, n.parse().unwrap_or(0)),
             ["album", id] => open_album(ui, id.into()),
-            ["busy"] => ui.set_busy(true),
+            ["busy"] => recheck_step(ui, Some(true)), // as if Board 1 were mid-upload
             ["recheck"] => recheck(ui),
             ["stop"] => stop(ui),
             ["fx", d] => ui.global::<Fx>().invoke_step(d.parse().unwrap_or(1)),
